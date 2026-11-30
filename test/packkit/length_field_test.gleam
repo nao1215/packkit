@@ -6,8 +6,10 @@ import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/string
+import gleeunit/should
 import packkit
 import packkit/archive
+import packkit/codec
 
 fn field(text: String, width: Int) -> BitArray {
   bit_array.from_string(string.pad_end(text, to: width, with: " "))
@@ -180,4 +182,84 @@ pub fn tar_size_past_the_input_is_invalid_test() -> Nil {
 pub fn tar_long_name_size_past_the_input_is_invalid_test() -> Nil {
   let bytes = <<tar_header("././@LongLink", 0x4C, 0o77777777777):bits, "x">>
   assert is_invalid(packkit.read(bytes, format: archive.Tar))
+}
+
+// DEFLATE, RFC 1951 section 3.2.7. A dynamic block declares 257 literal
+// and 1 distance code lengths. The code-length alphabet has two one-bit
+// codes, 0 for length 1 and 1 for the repeat symbol under test, and the
+// last repeat runs past the 258 lengths the header declared.
+
+const code_length_order = [
+  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]
+
+fn overrunning_block(
+  symbol: Int,
+  extra_bits: Int,
+  extras: List(Int),
+) -> BitArray {
+  let header = [#(1, 1), #(2, 2), #(0, 5), #(0, 5), #(15, 4)]
+  let code_lengths =
+    list.map(code_length_order, fn(code) {
+      case code == 1 || code == symbol {
+        True -> #(1, 3)
+        False -> #(0, 3)
+      }
+    })
+  let runs =
+    list.flat_map(extras, fn(extra) { [#(1, 1), #(extra, extra_bits)] })
+  let fields = list.flatten([header, code_lengths, [#(0, 1)], runs])
+  <<lsb_first(fields, 0, 0, <<>>):bits, 0, 0, 0, 0>>
+}
+
+/// Packs `#(value, width)` fields least significant bit first, the order
+/// DEFLATE reads them in.
+fn lsb_first(
+  fields: List(#(Int, Int)),
+  byte: Int,
+  filled: Int,
+  acc: BitArray,
+) -> BitArray {
+  case fields, filled {
+    _, 8 -> lsb_first(fields, 0, 0, <<acc:bits, byte>>)
+    [], 0 -> acc
+    [], _ -> <<acc:bits, byte>>
+    [#(_, 0), ..rest], _ -> lsb_first(rest, byte, filled, acc)
+    [#(value, width), ..rest], _ -> {
+      let bit = int.bitwise_and(value, 1)
+      lsb_first(
+        [#(int.bitwise_shift_right(value, 1), width - 1), ..rest],
+        int.bitwise_or(byte, int.bitwise_shift_left(bit, filled)),
+        filled + 1,
+        acc,
+      )
+    }
+  }
+}
+
+pub fn deflate_repeat_past_the_declared_lengths_is_invalid_test() -> Nil {
+  // 1 + 42 * 6 = 253 lengths, then 6 more.
+  overrunning_block(16, 2, list.repeat(3, times: 43))
+  |> packkit.decompress(with: codec.Deflate)
+  |> should.equal(
+    Error(codec.InvalidData(message: "code-length run exceeds declared total")),
+  )
+}
+
+pub fn deflate_zero_run_past_the_declared_lengths_is_invalid_test() -> Nil {
+  // 1 + 25 * 10 = 251 lengths, then 10 more.
+  overrunning_block(17, 3, list.repeat(7, times: 26))
+  |> packkit.decompress(with: codec.Deflate)
+  |> should.equal(
+    Error(codec.InvalidData(message: "zero-run symbol exceeds declared total")),
+  )
+}
+
+pub fn deflate_long_zero_run_past_the_declared_lengths_is_invalid_test() -> Nil {
+  // 1 + 138 = 139 lengths, then 138 more.
+  overrunning_block(18, 7, [127, 127])
+  |> packkit.decompress(with: codec.Deflate)
+  |> should.equal(
+    Error(codec.InvalidData(message: "long zero-run exceeds declared total")),
+  )
 }

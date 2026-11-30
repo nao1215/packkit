@@ -31,13 +31,15 @@ import packkit/internal/xz
 import packkit/internal/zlib
 import packkit/internal/zstd
 import packkit/limit
+import packkit/property_config
 
 fn bytes_gen() -> generator.Generator(BitArray) {
   generator.bit_array(generator.linear_range(from: 0, to: 256))
 }
 
 pub fn property_deflate_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "deflate",
     encode: fn(b) {
@@ -49,7 +51,8 @@ pub fn property_deflate_round_trip_test() -> Nil {
 }
 
 pub fn property_zlib_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "zlib",
     encode: fn(b) {
@@ -61,7 +64,8 @@ pub fn property_zlib_round_trip_test() -> Nil {
 }
 
 pub fn property_gzip_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "gzip",
     encode: gzip.encode_without_header,
@@ -70,7 +74,8 @@ pub fn property_gzip_round_trip_test() -> Nil {
 }
 
 pub fn property_lz4_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "lz4",
     encode: fn(b) {
@@ -82,7 +87,8 @@ pub fn property_lz4_round_trip_test() -> Nil {
 }
 
 pub fn property_snappy_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "snappy",
     encode: fn(b) {
@@ -94,7 +100,8 @@ pub fn property_snappy_round_trip_test() -> Nil {
 }
 
 pub fn property_bzip2_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "bzip2",
     encode: fn(b) {
@@ -106,7 +113,8 @@ pub fn property_bzip2_round_trip_test() -> Nil {
 }
 
 pub fn property_lzw_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "lzw",
     encode: fn(b) {
@@ -118,7 +126,8 @@ pub fn property_lzw_round_trip_test() -> Nil {
 }
 
 pub fn property_xz_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "xz",
     encode: fn(b) {
@@ -130,7 +139,8 @@ pub fn property_xz_round_trip_test() -> Nil {
 }
 
 pub fn property_zstd_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "zstd",
     encode: fn(b) {
@@ -142,7 +152,8 @@ pub fn property_zstd_round_trip_test() -> Nil {
 }
 
 pub fn property_brotli_round_trip_test() -> Nil {
-  metamon.forall_round_trip(
+  metamon.forall_round_trip_with(
+    config: property_config.config(),
     generator: bytes_gen(),
     name: "brotli",
     encode: fn(b) {
@@ -160,7 +171,7 @@ pub fn property_brotli_round_trip_test() -> Nil {
 /// preserving mutations (e.g. flipping a single payload byte) that
 /// would still round-trip but corrupt content.
 pub fn property_deflate_preserves_length_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(payload) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(payload) {
     let assert Ok(encoded) = deflate.encode(bytes: payload)
     assert result.map(
         packkit.decompress(encoded, with: codec.Deflate),
@@ -171,7 +182,7 @@ pub fn property_deflate_preserves_length_test() -> Nil {
 }
 
 pub fn property_lzw_preserves_length_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(payload) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(payload) {
     let assert Ok(encoded) = lzw.encode(bytes: payload)
     assert result.map(
         packkit.decompress(encoded, with: codec.Lzw),
@@ -247,7 +258,7 @@ fn check_single_entry_recipe_round_trip(
 }
 
 pub fn property_recipe_tar_gzip_round_trip_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(b) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(b) {
     check_single_entry_recipe_round_trip(
       packkit.Recipe(archive.Tar, [codec.Gzip]),
       b,
@@ -256,7 +267,7 @@ pub fn property_recipe_tar_gzip_round_trip_test() -> Nil {
 }
 
 pub fn property_recipe_tar_zstd_round_trip_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(b) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(b) {
     check_single_entry_recipe_round_trip(
       packkit.Recipe(archive.Tar, [codec.Zstd]),
       b,
@@ -265,7 +276,7 @@ pub fn property_recipe_tar_zstd_round_trip_test() -> Nil {
 }
 
 pub fn property_recipe_tar_xz_round_trip_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(b) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(b) {
     check_single_entry_recipe_round_trip(
       packkit.Recipe(archive.Tar, [codec.Xz]),
       b,
@@ -277,7 +288,7 @@ pub fn property_recipe_tar_bare_round_trip_test() -> Nil {
   // No outer codec — exercises the pack/unpack pipeline directly
   // against the tar encoder/decoder pair without the codec layer
   // masking shape-preserving mutations.
-  metamon.forall(bytes_gen(), fn(b) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(b) {
     check_single_entry_recipe_round_trip(packkit.Recipe(archive.Tar, []), b)
   })
 }
@@ -287,7 +298,7 @@ pub fn property_recipe_tar_bare_round_trip_test() -> Nil {
 /// the EOCD parser for arbitrary body sizes including the empty
 /// payload.
 pub fn property_recipe_zip_round_trip_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(body) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(body) {
     let arc =
       fixture.new(archive.Zip)
       |> fixture.add(entry: fixture.file(path: "f", body: body))
@@ -308,7 +319,7 @@ pub fn property_recipe_zip_round_trip_test() -> Nil {
 /// internal reversed list — the historical bug) would surface here
 /// instead of only through the hand-written duplicate-path fixture.
 pub fn property_entry_by_path_matches_list_find_on_entries_test() -> Nil {
-  metamon.forall(bytes_gen(), fn(body) {
+  metamon.forall_with(property_config.config(), bytes_gen(), fn(body) {
     let arc =
       fixture.new(archive.Tar)
       |> fixture.add_file(path: "a", body: body)

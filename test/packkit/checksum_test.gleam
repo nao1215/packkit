@@ -1,3 +1,5 @@
+import gleam/bit_array
+import gleam/int
 import gleeunit/should
 import packkit/internal/checksum
 
@@ -264,4 +266,16 @@ pub fn xxh64_reference_vectors_test() -> Nil {
   assert checksum.xxh64(counting_bytes(64)) == #(0xDB6713F0, 0xF7C67301)
   assert checksum.xxh64(counting_bytes(100)) == #(0x32166597, 0x6AC1E580)
   assert checksum.xxh64(counting_bytes(1000)) == #(0x0EBA4078, 0x6EF436B0)
+}
+
+pub fn hmac_sha1_uses_a_block_sized_key_as_it_is_test() -> Nil {
+  // RFC 2104: only a key longer than the 64-byte block is hashed first.
+  // Expected value from Python's hmac with key bytes 0..63.
+  let key =
+    int.range(from: 0, to: 64, with: <<>>, run: fn(acc, byte) {
+      <<acc:bits, byte>>
+    })
+  checksum.hmac_sha1(key: key, data: <<"Hi There":utf8>>)
+  |> bit_array.base16_encode
+  |> should.equal("5A2D38ED2A31F8154AE722EA44546462760F2D4A")
 }

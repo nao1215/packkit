@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/int
+import gleam/list
 import gleeunit/should
 import packkit/internal/fse
 
@@ -103,4 +104,43 @@ pub fn offset_table_covers_all_symbols_test() -> Nil {
 
 fn state_count(accuracy_log: Int) -> Int {
   int.bitwise_shift_left(1, accuracy_log)
+}
+
+// The four sequence-code tables of RFC 8878 section 3.1.1.3.2.1.1, code
+// by code. The first and last entry of every range guard is in here, so
+// moving a boundary by one changes a value.
+
+pub fn literal_length_tables_match_rfc_test() -> Nil {
+  let codes =
+    int.range(from: 0, to: 36, with: [], run: fn(acc, code) { [code, ..acc] })
+    |> list.reverse
+  list.map(codes, fse.ll_base)
+  |> should.equal([
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28,
+    32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768,
+    65_536,
+  ])
+  list.map(codes, fse.ll_extra_bits)
+  |> should.equal([
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6,
+    7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+  ])
+}
+
+pub fn match_length_tables_match_rfc_test() -> Nil {
+  let codes =
+    int.range(from: 0, to: 53, with: [], run: fn(acc, code) { [code, ..acc] })
+    |> list.reverse
+  list.map(codes, fse.ml_base)
+  |> should.equal([
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+    24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59,
+    67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16_387, 32_771, 65_539,
+  ])
+  list.map(codes, fse.ml_extra_bits)
+  |> should.equal([
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13,
+    14, 15, 16,
+  ])
 }

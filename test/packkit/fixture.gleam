@@ -1,4 +1,4 @@
-//// Small builders that keep the archive tests short.
+//// Small builders that keep the archive and codec tests short.
 
 import gleam/list
 import gleam/option.{None, Some}
@@ -90,4 +90,30 @@ pub fn with_owner(
 
 pub fn with_modified_at(entry: Entry, unix_seconds modified_at: Int) -> Entry {
   Entry(..entry, modified_at:)
+}
+
+/// `count` words drawn from six in an order fixed by `seed`: text with
+/// hundreds of short matches of a few lengths and offsets.
+pub fn words(seed seed: Int, count count: Int) -> BitArray {
+  words_loop(seed, count, <<>>)
+}
+
+fn words_loop(seed: Int, count: Int, acc: BitArray) -> BitArray {
+  case count {
+    0 -> acc
+    _ -> {
+      // Park-Miller: the product stays below 2^53, so the JavaScript
+      // target draws the same words as Erlang.
+      let seed = seed * 16_807 % 2_147_483_647
+      let word = case seed % 6 {
+        0 -> "alpha "
+        1 -> "beta "
+        2 -> "gamma "
+        3 -> "delta "
+        4 -> "epsilon "
+        _ -> "zeta "
+      }
+      words_loop(seed, count - 1, <<acc:bits, word:utf8>>)
+    }
+  }
 }
