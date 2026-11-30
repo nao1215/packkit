@@ -140,3 +140,36 @@ fn byte_range(from: Int, until: Int, acc: BitArray) -> BitArray {
   use <- bool.guard(when: from >= until, return: acc)
   byte_range(from + 1, until, <<acc:bits, from>>)
 }
+
+pub fn dynamic_matches_at_the_full_window_distance_test() -> Nil {
+  // 258 bytes, a run of one other byte, and the same 258 bytes again
+  // exactly 32_768 bytes later, the largest distance DEFLATE allows. As a
+  // match the second copy costs a few bytes; as literals about 250.
+  let phrase = pseudo_random_bytes(seed: 7, count: 258, acc: <<>>)
+  let payload = <<
+    phrase:bits,
+    repeat_byte(0xFF, 32_768 - 258, <<>>):bits,
+    phrase:bits,
+  >>
+  let encoded = deflate.encode_dynamic(bytes: payload)
+  assert bit_array.byte_size(encoded) < 400
+  packkit.decompress(encoded, with: codec.Deflate)
+  |> should.equal(Ok(payload))
+}
+
+fn pseudo_random_bytes(
+  seed seed: Int,
+  count count: Int,
+  acc acc: BitArray,
+) -> BitArray {
+  case count {
+    0 -> acc
+    _ -> {
+      let seed = seed * 16_807 % 2_147_483_647
+      pseudo_random_bytes(seed:, count: count - 1, acc: <<
+        acc:bits,
+        { seed % 128 },
+      >>)
+    }
+  }
+}

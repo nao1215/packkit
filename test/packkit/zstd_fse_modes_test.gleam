@@ -4,6 +4,7 @@
 
 import gleam/bit_array
 import gleam/int
+import gleam/list
 import gleam/string
 import gleeunit/should
 import packkit
@@ -92,4 +93,22 @@ pub fn zstd_fse_compressed_tables_shrink_word_text_test() -> Nil {
   let assert Ok(packed) =
     packkit.compress(fixture.words(seed: 7, count: 400), with: codec.Zstd)
   assert bit_array.byte_size(packed) <= 480
+}
+
+pub fn zstd_round_trips_literal_lengths_at_code_boundaries_test() -> Nil {
+  // A run of bytes that occur nowhere else between two copies of the same
+  // text is one sequence with that many literals. These are the first
+  // lengths of literal-length codes 16 to 26.
+  let words = fixture.words(seed: 7, count: 150)
+  [16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128]
+  |> list.each(fn(length) {
+    let unique =
+      int.range(from: 0x80, to: 0x80 + length, with: <<>>, run: fn(acc, byte) {
+        <<acc:bits, byte>>
+      })
+    let payload = <<words:bits, unique:bits, words:bits>>
+    let assert Ok(packed) = packkit.compress(payload, with: codec.Zstd)
+    packkit.decompress(packed, with: codec.Zstd)
+    |> should.equal(Ok(payload))
+  })
 }

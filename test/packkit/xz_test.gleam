@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/list
 import gleeunit/should
 import packkit
 import packkit/codec
@@ -407,4 +408,23 @@ pub fn decode_riscv_bcj_lzma2_chain_test() -> Nil {
     0x65, 0x6C, 0x6C, 0x6F, 0x20, 0x77, 0x6F, 0x72, 0x6C, 0x64, 0x31, 0x32, 0x33,
     0x34,
   >>)
+}
+
+pub fn encode_roundtrip_sizes_around_varint_bytes_test() -> Nil {
+  // The index stores sizes as 7-bit varints; 128 and 16_384 are the first
+  // sizes that need a second and a third byte.
+  [127, 128, 129, 16_383, 16_384]
+  |> list.each(fn(size) {
+    let payload = <<"x":utf8>> |> bit_array_repeat(size, <<>>)
+    let assert Ok(packed) = xz.encode(bytes: payload)
+    packkit.decompress(packed, with: codec.Xz)
+    |> should.equal(Ok(payload))
+  })
+}
+
+fn bit_array_repeat(piece: BitArray, times: Int, acc: BitArray) -> BitArray {
+  case times {
+    0 -> acc
+    _ -> bit_array_repeat(piece, times - 1, <<acc:bits, piece:bits>>)
+  }
 }
