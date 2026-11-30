@@ -19,12 +19,11 @@ const fixed_seed = 20_261_130
 pub fn config() -> metamon.Config {
   let seed = case getenv("PACKKIT_PROPERTY_SEED") {
     Ok("random") -> None
-    Ok(value) ->
-      case int.parse(value) {
-        Ok(seed) -> Some(seed)
-        Error(Nil) ->
-          panic as "PACKKIT_PROPERTY_SEED must be `random` or an integer"
-      }
+    Ok(value) -> {
+      let assert Ok(seed) = int.parse(value)
+        as "PACKKIT_PROPERTY_SEED must be `random` or an integer"
+      Some(seed)
+    }
     Error(Nil) -> Some(fixed_seed)
   }
   metamon.Config(..metamon.default_config(), seed:)
