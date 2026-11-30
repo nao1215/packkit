@@ -2,10 +2,13 @@
 //// (`RLE_Mode`, `FSE_Compressed_Mode`, and `Repeat_Mode`) in the
 //// Zstandard sequences section.
 
+import gleam/bit_array
+import gleam/int
 import gleam/string
 import gleeunit/should
 import packkit
 import packkit/codec
+import packkit/fixture
 
 pub fn zstd_rejects_first_block_of_repeat_mode_with_clear_error_test() -> Nil {
   // Repeat_Mode reuses the previous block's FSE table, but the
@@ -63,4 +66,30 @@ pub fn zstd_rejects_first_block_ml_repeat_mode_test() -> Nil {
       }
     _ -> should.fail()
   }
+}
+
+pub fn zstd_round_trips_a_block_with_fse_compressed_tables_test() -> Nil {
+  // Text drawn from a few words gives hundreds of short matches with
+  // skewed lengths and offsets, so the encoder picks FSE_Compressed_Mode
+  // for all three alphabets and the decoder reads the table descriptions
+  // back. The run of 64 bytes that occur nowhere else is a literal length
+  // of exactly 64, the first value of literal-length code 25.
+  let words = fixture.words(seed: 7, count: 150)
+  let unique =
+    int.range(from: 0x80, to: 0xC0, with: <<>>, run: fn(acc, byte) {
+      <<acc:bits, byte>>
+    })
+  let payload = <<words:bits, unique:bits, words:bits>>
+  let assert Ok(packed) = packkit.compress(payload, with: codec.Zstd)
+  packkit.decompress(packed, with: codec.Zstd)
+  |> should.equal(Ok(payload))
+}
+
+pub fn zstd_fse_compressed_tables_shrink_word_text_test() -> Nil {
+  // The tables are normalised from the symbol counts; 2397 bytes of word
+  // text pack into 467. A table that ignored the counts would still
+  // decode, but the block would grow by more than a tenth.
+  let assert Ok(packed) =
+    packkit.compress(fixture.words(seed: 7, count: 400), with: codec.Zstd)
+  assert bit_array.byte_size(packed) <= 480
 }

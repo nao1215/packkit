@@ -6,8 +6,8 @@
 //// `max_output_bytes`, no more entries than `max_members`, and only
 //// safe entry paths within the name and depth limits.
 ////
-//// metamon draws a new seed on every run and prints it on failure; the
-//// nightly workflow runs these with more cases.
+//// The edits come from the fixed seed in `property_config`; the nightly
+//// workflow runs these with new seeds and more cases.
 
 import gleam/bit_array
 import gleam/int
@@ -21,6 +21,7 @@ import packkit/archive.{type Archive, type ArchiveFormat, Archive}
 import packkit/codec.{type Codec}
 import packkit/internal/entry
 import packkit/limit.{Limits}
+import packkit/property_config
 import packkit/seven_z
 import packkit/zip
 
@@ -142,7 +143,7 @@ fn fuzz_codec(codec: Codec) -> Nil {
       let assert Ok(packed) = packkit.compress(plain, with: codec)
       packed
     })
-  metamon.forall(mutated(seeds), fn(bytes) {
+  metamon.forall_with(property_config.config(), mutated(seeds), fn(bytes) {
     codec_result_keeps_limits(packkit.decompress_with_limits(
       bytes,
       with: codec,
@@ -224,7 +225,7 @@ fn sample(format: ArchiveFormat) -> Archive {
 }
 
 fn fuzz_archive(format: ArchiveFormat, seeds: List(BitArray)) -> Nil {
-  metamon.forall(mutated(seeds), fn(bytes) {
+  metamon.forall_with(property_config.config(), mutated(seeds), fn(bytes) {
     archive_result_keeps_limits(packkit.read_with_limits(
       bytes,
       format:,

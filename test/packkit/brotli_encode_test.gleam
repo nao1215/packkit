@@ -6,6 +6,7 @@ import gleam/bit_array
 import gleeunit/should
 import packkit
 import packkit/codec
+import packkit/fixture
 import packkit/internal/brotli
 
 pub fn empty_round_trips_test() -> Nil {
@@ -75,4 +76,15 @@ fn make_zeros(remaining: Int, acc: BitArray) -> BitArray {
     0 -> acc
     _ -> make_zeros(remaining - 1, <<acc:bits, 0>>)
   }
+}
+
+/// LZ77: the match finder hashes the four bytes at each position, so
+/// 2397 bytes of text drawn from six words pack into 445. A hash that
+/// mixed in other bytes would miss most matches and still round-trip.
+pub fn lz77_finds_the_matches_in_word_text_test() -> Nil {
+  let payload = fixture.words(seed: 7, count: 400)
+  let assert Ok(encoded) = brotli.encode(bytes: payload)
+  assert bit_array.byte_size(encoded) <= 470
+  packkit.decompress(encoded, with: codec.Brotli)
+  |> should.equal(Ok(payload))
 }

@@ -19,6 +19,7 @@ import packkit/gzip
 import packkit/internal/checksum
 import packkit/internal/deflate
 import packkit/internal/zlib
+import packkit/property_config
 
 @external(erlang, "packkit_reference_ffi", "zlib_compress")
 @external(javascript, "./packkit_reference_ffi.mjs", "zlib_compress")
@@ -133,7 +134,7 @@ fn repeat(piece: BitArray, times: Int) -> BitArray {
 }
 
 pub fn reference_inflates_packkit_deflate_test() -> Nil {
-  metamon.forall(payload_gen(), fn(data) {
+  metamon.forall_with(property_config.config(), payload_gen(), fn(data) {
     let assert Ok(fixed) = deflate.encode(bytes: data)
     let dynamic = deflate.encode_dynamic(bytes: data)
     assert ref_raw_inflate(hex(fixed)) == Ok(hex(data))
@@ -142,14 +143,14 @@ pub fn reference_inflates_packkit_deflate_test() -> Nil {
 }
 
 pub fn packkit_inflates_reference_deflate_test() -> Nil {
-  metamon.forall(payload_gen(), fn(data) {
+  metamon.forall_with(property_config.config(), payload_gen(), fn(data) {
     let assert Ok(stream) = unhex(ref_raw_deflate(hex(data)))
     assert packkit.decompress(stream, with: codec.Deflate) == Ok(data)
   })
 }
 
 pub fn zlib_matches_reference_both_ways_test() -> Nil {
-  metamon.forall(payload_gen(), fn(data) {
+  metamon.forall_with(property_config.config(), payload_gen(), fn(data) {
     let assert Ok(ours) = zlib.encode(bytes: data)
     let assert Ok(theirs) = unhex(ref_zlib_compress(hex(data)))
     assert ref_zlib_uncompress(hex(ours)) == Ok(hex(data))
@@ -158,7 +159,7 @@ pub fn zlib_matches_reference_both_ways_test() -> Nil {
 }
 
 pub fn gzip_matches_reference_both_ways_test() -> Nil {
-  metamon.forall(payload_gen(), fn(data) {
+  metamon.forall_with(property_config.config(), payload_gen(), fn(data) {
     let ours = gzip.encode_without_header(data)
     let assert Ok(theirs) = unhex(ref_gzip(hex(data)))
     assert ref_gunzip(hex(ours)) == Ok(hex(data))
@@ -167,7 +168,7 @@ pub fn gzip_matches_reference_both_ways_test() -> Nil {
 }
 
 pub fn checksums_match_reference_test() -> Nil {
-  metamon.forall(payload_gen(), fn(data) {
+  metamon.forall_with(property_config.config(), payload_gen(), fn(data) {
     assert checksum.crc32(data: data) == ref_crc32(hex(data))
     assert checksum.adler32(data: data) == ref_adler32(hex(data))
     assert hex(checksum.sha256(data: data)) == ref_sha256(hex(data))
@@ -176,20 +177,25 @@ pub fn checksums_match_reference_test() -> Nil {
 }
 
 pub fn incremental_checksums_match_one_shot_test() -> Nil {
-  metamon.forall(generator.tuple2(payload_gen(), payload_gen()), fn(pair) {
-    let #(a, b) = pair
-    let whole = bit_array.append(a, b)
-    assert checksum.sha256_finalize(
-        state: checksum.sha256_init()
-        |> checksum.sha256_update(data: a)
-        |> checksum.sha256_update(data: b),
-      )
-      == checksum.sha256(data: whole)
-  })
+  metamon.forall_with(
+    property_config.config(),
+    generator.tuple2(payload_gen(), payload_gen()),
+    fn(pair) {
+      let #(a, b) = pair
+      let whole = bit_array.append(a, b)
+      assert checksum.sha256_finalize(
+          state: checksum.sha256_init()
+          |> checksum.sha256_update(data: a)
+          |> checksum.sha256_update(data: b),
+        )
+        == checksum.sha256(data: whole)
+    },
+  )
 }
 
 pub fn hmac_and_pbkdf2_match_reference_test() -> Nil {
-  metamon.forall(
+  metamon.forall_with(
+    property_config.config(),
     generator.tuple3(
       generator.bit_array(bytes: generator.range(from: 0, to: 80)),
       generator.bit_array(bytes: generator.range(from: 0, to: 40)),

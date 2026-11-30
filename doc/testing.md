@@ -10,11 +10,13 @@
 
 `test/packkit/limits_matrix_test.gleam` reads a valid archive with every reader, ZIP method and 7z method and encryption mode, and a valid stream with every codec, with one field of `Limits` set just below what the input needs, and expects `LimitExceeded` naming that field. `test/packkit/length_field_test.gleam` and `unsafe_path_read_test.gleam` feed hand-made headers with negative, oversized or inconsistent length fields and paths with `..`, and `checksum_verification_test.gleam` flips bytes covered by the LZ4 and Snappy checksums.
 
-`test/packkit/mutation_fuzz_test.gleam` starts from valid streams and archives for every decoder, applies one to four random edits (flipped bytes, truncation, inserted bytes, 32-bit fields overwritten with values such as `0xFFFFFFFF`, deleted runs) and checks that the decoder returns a `Result` within the limits: no panic or hang, no output over `max_output_bytes`, no more entries than `max_members`, and only safe paths within the name and depth limits. It uses metamon, so it draws a new seed on every run and the nightly job runs it with ten times the cases.
+`test/packkit/mutation_fuzz_test.gleam` starts from valid streams and archives for every decoder, applies one to four random edits (flipped bytes, truncation, inserted bytes, 32-bit fields overwritten with values such as `0xFFFFFFFF`, deleted runs) and checks that the decoder returns a `Result` within the limits: no panic or hang, no output over `max_output_bytes`, no more entries than `max_members`, and only safe paths within the name and depth limits. It uses metamon with the fixed seed described under Generated properties; the nightly job runs it with new seeds and ten times the cases.
 
 ## Generated properties
 
 `test/packkit/property_test.gleam` uses metamon: every codec decodes what it encodes, the tar and zip recipes round-trip random entries, `entry_by_path` agrees with a linear search, and the cumulative output limit holds across multi-member streams.
+
+Every metamon test takes its configuration from `test/packkit/property_config.gleam`, which replays one fixed seed, so `gleam test` checks the same inputs on every run. `PACKKIT_PROPERTY_SEED=random` draws a new seed for each property, and `PACKKIT_PROPERTY_SEED=<n>` replays seed `n`.
 
 ## Differential testing
 
@@ -23,7 +25,7 @@
 
 ## Nightly runs
 
-`.github/workflows/nightly-property.yml` runs the whole suite ten times with `METAMON_RUNS_MULTIPLIER=10`, each pass with a new seed. A failure report prints its seed, so the case can be replayed with `metamon.Config(..metamon.default_config(), seed: Some(seed))` and kept as a regression test.
+`.github/workflows/nightly-property.yml` runs the whole suite ten times with `METAMON_RUNS_MULTIPLIER=10` and `PACKKIT_PROPERTY_SEED=random`, so each pass draws new seeds. A failure report prints its seed; rerun with `PACKKIT_PROPERTY_SEED=<seed>` and keep the case as a regression test.
 
 ## Coverage
 
@@ -34,6 +36,8 @@
 `gleam run -m metamon/mutation -- run` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` on each change; `gleam run -m metamon/mutation -- gate` then fails on a survivor that `doc/mutation/baseline.json` does not list. `src/packkit/internal/brotli_dictionary.gleam`, a generated table, is left out. `.github/workflows/mutation.yml` mutates the modules a pull request or push changes and runs the gate; the weekly run mutates every module in 16 parts that take about 170 minutes each. `just mutation` and `just mutation-record` run the same steps locally.
 
 The baseline comes from the first full run on CI (2026-11-28, run 46076770221). To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. A loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
+
+The tests must pick the same inputs on every run, or the gate fails on code that has not changed. Until 2026-11-30 the metamon tests drew a new seed each run: a mutant that only some random inputs reach was killed in one weekly run and lived in the next, and the run of 2026-11-29 (46223800774) had 27 mutants with the opposite verdict to the baseline, 12 of them new survivors. The fixed seed in `property_config.gleam` removed that, and tests that kill those 12 directly were added: `bcj_test.gleam`, the RFC tables in `internal_fse_test.gleam`, the FSE_Compressed_Mode round trip and size check in `zstd_fse_modes_test.gleam`, the word-text size check in `brotli_encode_test.gleam`, the code-length overruns in `length_field_test.gleam` and the early match in `internal_lzma_test.gleam`. Changing the seed, a generator or a property changes which mutants die, so record the baseline again after such a change.
 
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |

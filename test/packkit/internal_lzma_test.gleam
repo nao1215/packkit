@@ -1,5 +1,6 @@
 import gleam/bit_array
 import gleeunit/should
+import packkit/codec
 import packkit/internal/lzma
 
 pub fn properties_default_xz_test() -> Nil {
@@ -136,4 +137,19 @@ fn repeat_bytes(value: BitArray, times: Int) -> BitArray {
     0 -> <<>>
     _ -> bit_array.concat([value, repeat_bytes(value, times - 1)])
   }
+}
+
+pub fn decode_rejects_a_match_before_any_output_test() -> Nil {
+  // With a code of all ones the range decoder reads every bit as 1, so
+  // the first symbol is a repeated match. Nothing has been written yet,
+  // so even distance 0 points before the start of the output.
+  let lzma_data = <<
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+  >>
+  let assert Ok(decoder) =
+    lzma.new(lzma_data, lzma.Properties(lc: 3, lp: 0, pb: 2), 100)
+  lzma.decode_into(decoder, 4)
+  |> should.equal(
+    Error(codec.InvalidData(message: "LZMA back-reference exceeds dictionary")),
+  )
 }

@@ -4,10 +4,12 @@ name: nightly-property
 # the Gleam counterpart of the nightly fuzzing the Go repositories run: ten
 # passes of the suite, each with METAMON_RUNS_MULTIPLIER=10. A single pass
 # at 100x would hit eunit's 5-second limit per test; ten passes stay under
-# it, and each draws a new random seed, so together they cover as many
-# inputs. Pull requests keep the normal count so they stay fast. A failure
-# report prints its seed, so the case can be reproduced with
-# `Config(..default_config(), seed: Some(seed))` and kept as a regression test.
+# it, and PACKKIT_PROPERTY_SEED=random gives each a new random seed, so
+# together they cover as many inputs. Other runs replay the fixed seed in
+# test/packkit/property_config.gleam at the normal count, so they stay fast
+# and mutation testing sees the same inputs every week. A failure report
+# prints its seed: rerun with PACKKIT_PROPERTY_SEED=<seed> and keep the case
+# as a regression test.
 
 on:
   schedule:
@@ -39,6 +41,7 @@ jobs:
       - name: Property tests, ten passes at 10 times the runs
         env:
           METAMON_RUNS_MULTIPLIER: "10"
+          PACKKIT_PROPERTY_SEED: random
         run: |
           set -e
           for pass in 1 2 3 4 5 6 7 8 9 10; do
