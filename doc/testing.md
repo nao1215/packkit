@@ -35,9 +35,9 @@ Every metamon test takes its configuration from `test/packkit/property_config.gl
 
 `gleam run -m metamon/mutation -- run` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` on each change; `gleam run -m metamon/mutation -- gate` then fails on a survivor that `doc/mutation/baseline.json` does not list. `src/packkit/internal/brotli_dictionary.gleam`, a generated table, is left out. `.github/workflows/mutation.yml` mutates the modules a pull request or push changes and runs the gate; the weekly run mutates every module in 16 parts that take about 170 minutes each. `just mutation` and `just mutation-record` run the same steps locally.
 
-The baseline comes from the first full run on CI (2026-11-28, run 46076770221). To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. A loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
+The baseline comes from a full run on CI with the fixed seed (2026-11-30, run 46351804433). To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. A loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
 
-The tests must pick the same inputs on every run, or the gate fails on code that has not changed. Until 2026-11-30 the metamon tests drew a new seed each run: a mutant that only some random inputs reach was killed in one weekly run and lived in the next, and the run of 2026-11-29 (46223800774) had 27 mutants with the opposite verdict to the baseline, 12 of them new survivors. The fixed seed in `property_config.gleam` removed that, and tests that kill those 12 directly were added: `bcj_test.gleam`, the RFC tables in `internal_fse_test.gleam`, the FSE_Compressed_Mode round trip and size check in `zstd_fse_modes_test.gleam`, the word-text size check in `brotli_encode_test.gleam`, the code-length overruns in `length_field_test.gleam` and the early match in `internal_lzma_test.gleam`. Changing the seed, a generator or a property changes which mutants die, so record the baseline again after such a change.
+The tests must pick the same inputs on every run, or the gate fails on code that has not changed. Until 2026-11-30 the metamon tests drew a new seed each run: a mutant that only some random inputs reach was killed in one weekly run and lived in the next, and the run of 2026-11-29 (46223800774) had 27 mutants with the opposite verdict to the baseline, 12 of them new survivors. The fixed seed in `property_config.gleam` removed that, and tests that kill those 12 directly were added: `bcj_test.gleam`, the RFC tables in `internal_fse_test.gleam`, the FSE_Compressed_Mode round trip and size check in `zstd_fse_modes_test.gleam`, the word-text size check in `brotli_encode_test.gleam`, the code-length overruns in `length_field_test.gleam` and the early match in `internal_lzma_test.gleam`. Changing the seed, a generator or a property changes which mutants die, so record the baseline again after such a change. That run left six survivors the random seeds used to kill; tests added after it kill five of them (the xz varint at 128, a DEFLATE match at exactly 32 KiB, zstd literal lengths 40 and 48, an HMAC-SHA1 key of exactly 64 bytes), and the baseline still lists them as lived until the next recording. The sixth, `raw >= u32_bound` to `>` in `lzma.shift_low_left_byte`, differs only when the range coder's low register is exactly 2^24 before a shift; no input that reaches it is known, so it stays in the baseline.
 
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |
@@ -47,30 +47,30 @@ The tests must pick the same inputs on every run, or the gate fails on code that
 | `packkit/gzip` | 15 | 13 | 0 | 53.6% |
 | `packkit/internal/aes` | 12 | 1 | 0 | 92.3% |
 | `packkit/internal/ar` | 16 | 15 | 0 | 51.6% |
-| `packkit/internal/bcj` | 65 | 95 | 0 | 40.6% |
+| `packkit/internal/bcj` | 71 | 89 | 0 | 44.4% |
 | `packkit/internal/bcj2` | 14 | 13 | 0 | 51.9% |
-| `packkit/internal/brotli` | 237 | 166 | 0 | 58.8% |
+| `packkit/internal/brotli` | 265 | 138 | 0 | 65.8% |
 | `packkit/internal/brotli_context` | 3 | 0 | 0 | 100.0% |
 | `packkit/internal/brotli_transform` | 1 | 11 | 0 | 8.3% |
 | `packkit/internal/bytes` | 12 | 7 | 0 | 63.2% |
 | `packkit/internal/bzip2` | 150 | 55 | 1 | 73.3% |
-| `packkit/internal/checksum` | 56 | 7 | 0 | 88.9% |
+| `packkit/internal/checksum` | 55 | 8 | 0 | 87.3% |
 | `packkit/internal/cpio` | 37 | 11 | 0 | 77.1% |
-| `packkit/internal/deflate` | 282 | 78 | 0 | 78.3% |
+| `packkit/internal/deflate` | 283 | 77 | 0 | 78.6% |
 | `packkit/internal/entry` | 8 | 3 | 0 | 72.7% |
-| `packkit/internal/fse` | 52 | 12 | 0 | 81.3% |
+| `packkit/internal/fse` | 55 | 9 | 0 | 85.9% |
 | `packkit/internal/huf` | 63 | 22 | 0 | 74.1% |
 | `packkit/internal/lz4` | 27 | 29 | 0 | 48.2% |
-| `packkit/internal/lz77` | 27 | 21 | 0 | 56.3% |
-| `packkit/internal/lzma` | 192 | 52 | 3 | 78.9% |
+| `packkit/internal/lz77` | 30 | 18 | 0 | 62.5% |
+| `packkit/internal/lzma` | 191 | 53 | 3 | 78.5% |
 | `packkit/internal/lzw` | 35 | 35 | 0 | 50.0% |
 | `packkit/internal/snappy` | 22 | 43 | 0 | 33.8% |
 | `packkit/internal/tar` | 38 | 23 | 0 | 62.3% |
 | `packkit/internal/xxh32` | 10 | 0 | 0 | 100.0% |
-| `packkit/internal/xz` | 73 | 20 | 0 | 78.5% |
+| `packkit/internal/xz` | 72 | 21 | 0 | 77.4% |
 | `packkit/internal/zlib` | 9 | 0 | 0 | 100.0% |
-| `packkit/internal/zstd` | 113 | 244 | 0 | 31.7% |
+| `packkit/internal/zstd` | 177 | 180 | 0 | 49.6% |
 | `packkit/seven_z` | 156 | 112 | 0 | 58.2% |
 | `packkit/zip` | 109 | 158 | 0 | 40.8% |
-| all | 1852 | 1250 | 4 | 59.8% |
+| all | 1954 | 1148 | 4 | 63.0% |
 <!-- mutation:end -->
