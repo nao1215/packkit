@@ -65,7 +65,6 @@ module packkit/codec
     Zstd
     Brotli
   type CodecError
-    EmptyInput
     InvalidData(message: String)
     LimitExceeded(limit: String, actual: Int)
     DictionaryRequired
