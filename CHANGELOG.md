@@ -7,6 +7,8 @@ The `Unreleased` section is the staging area for post-release changes
 
 ## Unreleased
 
+## [0.6.1] - 2026-12-02
+
 ### Fixed
 
 - Reverted the breaking change in 0.6.0: `codec.EmptyInput` is removed again, and `packkit.decompress` and `gzip.decode` return `InvalidData` for empty input with the same per-format message as 0.5.x, such as `"gzip header truncated"`. The public API is the same as 0.5.1. The Zstandard Content_Checksum check from 0.6.0 stays. Do not use 0.6.0.
