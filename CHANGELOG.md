@@ -7,6 +7,8 @@ The `Unreleased` section is the staging area for post-release changes
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-02
+
 ### Fixed
 
 - The Zstandard decoder now checks the Content_Checksum (the low 32 bits of XXH64 of the frame's content) when the frame sets the checksum flag. A corrupted frame returned different bytes instead of `InvalidData`.
