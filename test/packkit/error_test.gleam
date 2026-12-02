@@ -6,11 +6,6 @@ import packkit/codec
 import packkit/gzip
 import packkit/limit
 
-pub fn codec_error_to_string_empty_input_test() -> Nil {
-  codec.error_to_string(codec.EmptyInput)
-  |> should.equal("codec: empty input")
-}
-
 pub fn codec_error_to_string_test() -> Nil {
   codec.error_to_string(codec.InvalidData(message: "truncated"))
   |> should.equal("codec: invalid data: truncated")
@@ -46,49 +41,27 @@ pub fn archive_error_to_string_comment_unsupported_test() -> Nil {
   |> should.equal("archive: tar cannot store an archive comment")
 }
 
-const compressed_codecs = [
-  codec.Deflate,
-  codec.Zlib,
-  codec.Gzip,
-  codec.Lz4,
-  codec.Snappy,
-  codec.Bzip2,
-  codec.Lzw,
-  codec.Xz,
-  codec.Zstd,
-  codec.Brotli,
-]
-
-// Every compressed format needs at least a header, so empty input is
-// invalid, and every codec reports it the same way instead of with a
-// format-specific truncation message.
-pub fn empty_input_is_the_same_error_for_every_codec_test() -> Nil {
-  let empty = codec.EmptyInput
-  compressed_codecs
-  |> list.each(fn(with) {
-    assert packkit.decompress(<<>>, with:) == Error(empty)
-    assert packkit.decompress_with_limits(
-        <<>>,
-        with:,
-        limits: limit.Limits(..limit.default(), max_input_bytes: 0),
-      )
-      == Error(empty)
+// Empty input is InvalidData with each format's own truncation message,
+// as in 0.5.x. 0.6.0 returned a separate EmptyInput error, which broke
+// callers that matched every CodecError variant.
+pub fn empty_input_is_invalid_data_with_the_format_message_test() -> Nil {
+  [
+    #(codec.Deflate, "truncated deflate bit stream"),
+    #(codec.Zlib, "zlib: input too short for header"),
+    #(codec.Gzip, "gzip header truncated"),
+    #(codec.Lz4, "lz4: frame header truncated"),
+    #(codec.Snappy, "snappy: missing stream identifier"),
+    #(codec.Bzip2, "invalid bzip2 stream header"),
+    #(codec.Lzw, "lzw stream missing 1F 9D magic"),
+    #(codec.Xz, "invalid xz stream header"),
+    #(codec.Zstd, "missing zstd frame magic"),
+    #(codec.Brotli, "truncated brotli bit stream"),
+  ]
+  |> list.each(fn(pair) {
+    let #(with, message) = pair
+    assert packkit.decompress(<<>>, with:) == Error(codec.InvalidData(message:))
   })
   assert packkit.decompress(<<>>, with: codec.Identity) == Ok(<<>>)
-  assert gzip.decode(<<>>, limits: limit.default()) == Error(empty)
-}
-
-pub fn empty_input_through_a_recipe_is_the_same_error_test() -> Nil {
-  let recipe = packkit.Recipe(format: archive.Tar, codecs: [codec.Gzip])
-  assert packkit.unpack(<<>>, using: recipe)
-    == Error(archive.CodecFailed(step: "decode", cause: codec.EmptyInput))
-}
-
-// A stream cut off after its first byte is still a truncation, not an
-// empty input.
-pub fn one_byte_input_is_not_reported_as_empty_test() -> Nil {
-  compressed_codecs
-  |> list.each(fn(with) {
-    assert packkit.decompress(<<0x1f>>, with:) != Error(codec.EmptyInput)
-  })
+  assert gzip.decode(<<>>, limits: limit.default())
+    == Error(codec.InvalidData(message: "gzip header truncated"))
 }
