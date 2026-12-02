@@ -23,6 +23,14 @@ lint:
 typecheck:
   gleam check
 
+# Compare the public API with test/public_api.txt.
+public-api-check:
+  python3 scripts/public_api.py check
+
+# Rewrite test/public_api.txt after an intended API change.
+public-api-update:
+  python3 scripts/public_api.py update
+
 build:
   gleam build --warnings-as-errors
 
@@ -51,6 +59,7 @@ docs:
 check: clean
   gleam format --check src/ test/
   gleam check
+  python3 scripts/public_api.py check
   gleam run -m glinter
   gleam build --warnings-as-errors
   gleam test
@@ -60,6 +69,7 @@ ci: deps check build-javascript test-javascript
 all: clean deps
   gleam format --check src/ test/
   gleam check
+  python3 scripts/public_api.py check
   gleam run -m glinter
   gleam build --warnings-as-errors --target erlang
   gleam build --warnings-as-errors --target javascript

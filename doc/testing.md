@@ -6,6 +6,10 @@
 
 `test/packkit/<format>_test.gleam` checks each codec and archive format (tar, zip, 7z, ar, cpio, gzip, zstd, xz, bzip2, lz4, snappy, brotli, LZW) against hand-made and specification inputs, including malformed and truncated streams and resource limits. `test/packkit/readme_examples_test.gleam` runs the README examples.
 
+## Public API
+
+`test/public_api.txt` lists every public type, constructor, constant and function signature, written by `scripts/public_api.py` from `gleam export package-interface`. CI and `just public-api-check` fail when the API no longer matches the file, so a removed function, a changed signature or a new constructor shows up in review. After an intended change, run `just public-api-update` and commit the file.
+
 ## Limits and malformed input
 
 `test/packkit/limits_matrix_test.gleam` reads a valid archive with every reader, ZIP method and 7z method and encryption mode, and a valid stream with every codec, with one field of `Limits` set just below what the input needs, and expects `LimitExceeded` naming that field. `test/packkit/length_field_test.gleam` and `unsafe_path_read_test.gleam` feed hand-made headers with negative, oversized or inconsistent length fields and paths with `..`, and `checksum_verification_test.gleam` flips bytes covered by the LZ4 and Snappy checksums.
