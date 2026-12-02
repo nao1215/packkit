@@ -1,0 +1,119 @@
+// Public API of packkit, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module packkit
+  type Detected
+    Compressed(codec: packkit/codec.Codec)
+    Archived(recipe: Recipe)
+  type Recipe
+    Recipe(format: packkit/archive.ArchiveFormat, codecs: List(packkit/codec.Codec))
+  fn compress(BitArray, with: packkit/codec.Codec) -> Result(BitArray, packkit/codec.CodecError)
+  fn decompress(BitArray, with: packkit/codec.Codec) -> Result(BitArray, packkit/codec.CodecError)
+  fn decompress_with_limits(BitArray, with: packkit/codec.Codec, limits: packkit/limit.Limits) -> Result(BitArray, packkit/codec.CodecError)
+  fn detect(path: String, bytes: BitArray) -> Result(Detected, Nil)
+  fn detect_bytes(BitArray) -> Result(Detected, Nil)
+  fn detect_filename(String) -> Result(Detected, Nil)
+  fn pack(packkit/archive.Archive, using: Recipe) -> Result(BitArray, packkit/archive.ArchiveError)
+  fn read(BitArray, format: packkit/archive.ArchiveFormat) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn read_with_limits(BitArray, format: packkit/archive.ArchiveFormat, limits: packkit/limit.Limits) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn unpack(BitArray, using: Recipe) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn unpack_with_limits(BitArray, using: Recipe, limits: packkit/limit.Limits) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn write(packkit/archive.Archive) -> Result(BitArray, packkit/archive.ArchiveError)
+
+module packkit/archive
+  type Archive
+    Archive(format: ArchiveFormat, entries: List(Entry), comment: gleam/option.Option(String))
+  type ArchiveError
+    InvalidData(message: String)
+    Unsupported(feature: String)
+    EntryRejected(path: String, reason: String)
+    LimitExceeded(limit: String, actual: Int)
+    FieldOverflow(field: String, value: Int, max: Int)
+    CommentUnsupported(format: ArchiveFormat)
+    FormatMismatch(archive: ArchiveFormat, requested: ArchiveFormat)
+    CodecFailed(step: String, cause: packkit/codec.CodecError)
+  type ArchiveFormat
+    Tar
+    Zip
+    SevenZ
+    Cpio
+    Ar
+  type Entry
+    Entry(path: String, kind: EntryKind, mode: Int, user_id: Int, group_id: Int, modified_at: Int)
+  type EntryKind
+    File(body: BitArray)
+    Directory
+    Symlink(target: String)
+    Hardlink(target: String)
+  fn entry_by_path(Archive, path: String) -> Result(Entry, Nil)
+  fn error_to_string(ArchiveError) -> String
+  fn format_to_string(ArchiveFormat) -> String
+  fn new_entry(path: String, kind: EntryKind) -> Entry
+
+module packkit/codec
+  type Codec
+    Identity
+    Deflate
+    Zlib
+    Gzip
+    Lz4
+    Snappy
+    Bzip2
+    Lzw
+    Xz
+    Zstd
+    Brotli
+  type CodecError
+    EmptyInput
+    InvalidData(message: String)
+    LimitExceeded(limit: String, actual: Int)
+    DictionaryRequired
+    Unsupported(feature: String)
+  fn error_to_string(CodecError) -> String
+
+module packkit/gzip
+  type Decoded
+    Decoded(header: Header, payload: BitArray)
+  type Header
+    Header(name: gleam/option.Option(String), comment: gleam/option.Option(String), modified_at: gleam/option.Option(Int), extra: List(Subfield))
+  type HeaderError
+    NameContainsNul
+    CommentContainsNul
+    ModifiedAtOutOfRange(value: Int)
+    SubfieldIdOutOfRange(id_1: Int, id_2: Int)
+    SubfieldTooLong(length: Int)
+    ExtraTooLong(length: Int)
+  type Subfield
+    Subfield(id_1: Int, id_2: Int, data: BitArray)
+  fn decode(BitArray, limits: packkit/limit.Limits) -> Result(Decoded, packkit/codec.CodecError)
+  fn encode(BitArray, header: Header) -> Result(BitArray, HeaderError)
+
+module packkit/limit
+  type Limits
+    Limits(max_input_bytes: Int, max_output_bytes: Int, max_members: Int, max_entry_name_bytes: Int, max_entry_depth: Int)
+  fn default() -> Limits
+
+module packkit/seven_z
+  type Encryption
+    Unencrypted
+    EncryptContents(password: String)
+    EncryptContentsAndHeaders(password: String)
+  type Method
+    Lzma
+    Copy
+    Deflate
+    Bzip2
+  fn decode_with_password(bytes: BitArray, password: String, limits: packkit/limit.Limits) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn encode(packkit/archive.Archive, method: Method, encryption: Encryption) -> Result(BitArray, packkit/archive.ArchiveError)
+
+module packkit/zip
+  type Method
+    Store
+    Deflate
+    Bzip2
+    Lzma
+    Zstd
+    Xz
+  fn decode_with_password(bytes: BitArray, password: String, limits: packkit/limit.Limits) -> Result(packkit/archive.Archive, packkit/archive.ArchiveError)
+  fn encode(packkit/archive.Archive, method: Method) -> Result(BitArray, packkit/archive.ArchiveError)
