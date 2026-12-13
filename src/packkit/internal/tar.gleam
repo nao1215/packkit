@@ -337,10 +337,10 @@ fn header_to_entry(
   limits: limit.Limits,
 ) -> Result(archive.Entry, archive.ArchiveError) {
   use <- bool.guard(
-    when: string.byte_size(header.name) > limits.max_entry_name_bytes,
+    when: bytes.utf8_size(header.name) > limits.max_entry_name_bytes,
     return: Error(archive.LimitExceeded(
       limit: "max_entry_name_bytes",
-      actual: string.byte_size(header.name),
+      actual: bytes.utf8_size(header.name),
     )),
   )
 
@@ -599,9 +599,9 @@ fn search_prefix_split(
       let prefix = string.join(left, "/")
       let rest = string.join(right, "/")
       let fits =
-        string.byte_size(prefix) <= prefix_size
-        && string.byte_size(rest) <= name_size
-        && string.byte_size(rest) > 0
+        bytes.utf8_size(prefix) <= prefix_size
+        && bytes.utf8_size(rest) <= name_size
+        && bytes.utf8_size(rest) > 0
       let next_best = case fits {
         True -> Some(#(prefix, rest))
         False -> best

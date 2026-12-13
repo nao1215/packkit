@@ -1284,10 +1284,10 @@ fn parse_central_directory(
       }
 
       use <- bool.guard(
-        when: string.byte_size(name) > limits.max_entry_name_bytes,
+        when: bytes.utf8_size(name) > limits.max_entry_name_bytes,
         return: Error(archive.LimitExceeded(
           limit: "max_entry_name_bytes",
-          actual: string.byte_size(name),
+          actual: bytes.utf8_size(name),
         )),
       )
 

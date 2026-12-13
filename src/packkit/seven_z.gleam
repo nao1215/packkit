@@ -3876,7 +3876,7 @@ fn add_checked(
   acc: List(archive.Entry),
   limits: limit.Limits,
 ) -> Result(List(archive.Entry), archive.ArchiveError) {
-  let name_bytes = string.byte_size(name)
+  let name_bytes = bytes.utf8_size(name)
   use <- bool.guard(
     when: name_bytes > limits.max_entry_name_bytes,
     return: Error(archive.LimitExceeded(

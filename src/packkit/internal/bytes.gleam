@@ -114,6 +114,11 @@ fn repeat_window(window: BitArray, length: Int) -> BitArray {
   }
 }
 
+/// Returns the size of `text` encoded as UTF-8, in bytes.
+pub fn utf8_size(text: String) -> Int {
+  bit_array.byte_size(bit_array.from_string(text))
+}
+
 /// Builds a bit array from a list of byte values.
 pub fn from_list(values: List(Int)) -> BitArray {
   list.fold(values, <<>>, fn(acc, byte) { <<acc:bits, byte>> })

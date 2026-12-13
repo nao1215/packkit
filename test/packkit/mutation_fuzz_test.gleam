@@ -246,7 +246,8 @@ fn archive_result_keeps_limits(
       assert list.length(read.entries) <= fuzz_limits.max_members
       assert total <= fuzz_limits.max_output_bytes
       list.each(read.entries, fn(e) {
-        assert string.byte_size(e.path) <= fuzz_limits.max_entry_name_bytes
+        assert bit_array.byte_size(bit_array.from_string(e.path))
+          <= fuzz_limits.max_entry_name_bytes
         assert entry.depth(e.path) <= fuzz_limits.max_entry_depth
         assert entry.check_path(e.path) == Ok(Nil)
       })
