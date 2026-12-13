@@ -97,10 +97,10 @@ fn decode_loop(
             string_table,
           ))
           use <- bool.guard(
-            when: string.byte_size(name) > limits.max_entry_name_bytes,
+            when: bytes.utf8_size(name) > limits.max_entry_name_bytes,
             return: Error(archive.LimitExceeded(
               limit: "max_entry_name_bytes",
-              actual: string.byte_size(name),
+              actual: bytes.utf8_size(name),
             )),
           )
           use base_entry <- result.try(
@@ -395,7 +395,7 @@ fn checked_decimal_field(
   field: String,
 ) -> Result(BitArray, archive.ArchiveError) {
   let raw = int.to_string(value)
-  let raw_size = string.byte_size(raw)
+  let raw_size = bytes.utf8_size(raw)
   case value < 0 || raw_size > width {
     True -> {
       let max_value = pow_int(10, width) - 1
@@ -415,7 +415,7 @@ fn checked_octal_field(
   field: String,
 ) -> Result(BitArray, archive.ArchiveError) {
   let raw = int.to_base8(value)
-  let raw_size = string.byte_size(raw)
+  let raw_size = bytes.utf8_size(raw)
   case value < 0 || raw_size > width {
     True -> {
       let max_value = pow_int(8, width) - 1

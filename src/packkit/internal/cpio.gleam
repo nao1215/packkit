@@ -11,7 +11,6 @@ import gleam/bool
 import gleam/int
 import gleam/list
 import gleam/result
-import gleam/string
 import packkit/archive
 import packkit/internal/bytes
 import packkit/internal/entry
@@ -157,10 +156,10 @@ fn header_to_entry(
   limits: limit.Limits,
 ) -> Result(archive.Entry, archive.ArchiveError) {
   use <- bool.guard(
-    when: string.byte_size(name) > limits.max_entry_name_bytes,
+    when: bytes.utf8_size(name) > limits.max_entry_name_bytes,
     return: Error(archive.LimitExceeded(
       limit: "max_entry_name_bytes",
-      actual: string.byte_size(name),
+      actual: bytes.utf8_size(name),
     )),
   )
 
