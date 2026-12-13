@@ -1,8 +1,9 @@
 name: Mutation testing
 
 # Mutants of the modules a pull request or push changes, with
-# `gleam run -m metamon/mutation`. A survivor that doc/mutation/baseline.json
-# does not list fails the job. The weekly run mutates every module; it has
+# `gleam run -m metamon/mutation`, split into 8 parts and joined by the
+# `Mutation testing` job. A survivor that doc/mutation/baseline.json
+# does not list fails that job. The weekly run mutates every module; it has
 # about 3100 mutants, so it is split into 16 parts that run in parallel and a
 # job that joins them. A part takes about 170 minutes (2026-11-27).
 
@@ -26,21 +27,18 @@ env:
   EXCLUDE: src/packkit/internal/brotli_dictionary.gleam
 
 jobs:
-  changed:
-    name: Mutation testing
+  pick:
+    name: Mutation testing (pick modules)
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 10
+    outputs:
+      files: ${{ steps.files.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
-        with:
-          otp-version: "29"
-          gleam-version: "1.x"
-      - run: gleam deps download
       - name: Pick the modules to mutate
         id: files
         env:
@@ -63,15 +61,78 @@ jobs:
             files=$(git diff --name-only --diff-filter=AMR "$BEFORE" HEAD -- 'src/*.gleam' 'src/**/*.gleam' | { grep -v -x "$EXCLUDE" || true; } | tr '\n' ' ')
           fi
           echo "files=$files" >> "$GITHUB_OUTPUT"
-      - name: Mutate the changed modules
-        if: steps.files.outputs.files != ''
+
+  # zip.gleam and seven_z.gleam have about 270 mutants each, more than one
+  # job mutates in 120 minutes, so the changed modules are split like the
+  # weekly run.
+  changed-part:
+    name: Mutation testing (changed, part ${{ matrix.part }} of 8)
+    needs: pick
+    if: needs.pick.outputs.files != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "29"
+          gleam-version: "1.x"
+      - run: gleam deps download
+      - name: Mutate part of the changed modules
         env:
-          FILES: ${{ steps.files.outputs.files }}
+          FILES: ${{ needs.pick.outputs.files }}
+          PART: ${{ matrix.part }}
+        run: |
+          # shellcheck disable=SC2086
+          gleam run -m metamon/mutation -- run --workers 4 --shard "$PART/8" $FILES
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-changed-${{ matrix.part }}
+          path: build/mutation/results.json
+
+  changed:
+    name: Mutation testing
+    needs: [pick, changed-part]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check the parts
+        env:
+          PICK: ${{ needs.pick.result }}
+          PARTS: ${{ needs.changed-part.result }}
+        run: |
+          echo "pick: $PICK, parts: $PARTS"
+          [ "$PICK" = success ] || exit 1
+          [ "$PARTS" = success ] || [ "$PARTS" = skipped ] || exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.pick.outputs.files != ''
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        if: needs.pick.outputs.files != ''
+        with:
+          otp-version: "29"
+          gleam-version: "1.x"
+      - if: needs.pick.outputs.files != ''
+        run: gleam deps download
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.pick.outputs.files != ''
+        with:
+          pattern: mutation-changed-*
+          path: parts
+      - name: Join the parts and gate
+        if: needs.pick.outputs.files != ''
         run: |
           set -e
+          gleam run -m metamon/mutation -- merge parts/*/results.json
           gleam run -m metamon/mutation -- doc-check
-          # shellcheck disable=SC2086
-          gleam run -m metamon/mutation -- run --workers 4 $FILES
           gleam run -m metamon/mutation -- gate
 
   part:
