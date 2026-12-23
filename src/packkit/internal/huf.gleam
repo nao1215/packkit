@@ -2,12 +2,6 @@
 //// Compressed_Literals_Block (RFC 8478 §4.2.1), and the Huffman code
 //// construction the DEFLATE, bzip2, Brotli and Zstandard encoders share.
 ////
-//// Initial scope: direct-weight tree description
-//// (`header_byte >= 128`) and single-bitstream form.  Once this
-//// foundation is stable the FSE-weight form and the 4-stream
-//// jump-table form can be layered on top without touching the
-//// Huffman table builder or the bitstream walker.
-////
 //// References:
 //// * RFC 8478 §4.2.1 (zstd specification).
 //// * `doc/reference/zstd/lib/common/entropy_common.c`

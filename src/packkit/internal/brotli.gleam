@@ -58,48 +58,21 @@ import packkit/internal/huf
 import packkit/internal/lz77
 import packkit/limit
 
-/// Encode `bytes` as a Brotli stream made up of uncompressed
-/// metablocks (RFC 7932 §9.2 `ISUNCOMPRESSED` form) followed by a
-/// final empty `ISLAST` marker.  The output is a valid Brotli stream
-/// that any conforming decoder accepts; it does no actual LZ77 or
-/// Huffman compression yet, but it does let
-/// `packkit.compress(..., with: codec.brotli())` round-trip with the
-/// matching decoder.
+/// Encode `bytes` as a Brotli stream.
 ///
-/// Note: RFC 7932 §9.2 mandates that `ISLAST=1` metablocks are
-/// compressed (there is no `ISUNCOMPRESSED` bit in that branch), so
-/// uncompressed payload bytes are emitted as one or more `ISLAST=0`
-/// metablocks and the stream is terminated with a separate empty
-/// `ISLAST=1, ISLASTEMPTY=1` marker.
+/// The smallest of three forms is returned:
+///   1. Uncompressed metablocks (RFC 7932 §9.2 `ISUNCOMPRESSED`) with
+///      `ISLAST=0`, followed by an empty `ISLAST=1, ISLASTEMPTY=1` marker,
+///      because a last metablock cannot be uncompressed.
+///   2. A single `ISLAST=1` compressed metablock that emits the entire
+///      payload as Huffman-coded literals.
+///   3. A single compressed metablock with LZ77 matches.
 pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
   let total = bit_array.byte_size(bytes)
-  case total {
-    // Empty payload still needs a valid stream: WBITS + ISLAST=1
-    // ISLASTEMPTY=1 marker.
-    0 -> {
-      let writer = new_bit_writer()
-      let writer = bw_write(writer, 0, 1)
-      let writer = emit_empty_last_metablock(writer)
-      Ok(bw_flush(writer))
-    }
-    _ -> Ok(pick_smaller_brotli_stream(bytes, total))
-  }
-}
-
-// Encode `bytes` two ways and return the smaller stream:
-//   1. The existing uncompressed-metablock chain (one or more
-//      ISLAST=0 uncompressed metablocks + a final ISLAST=1
-//      ISLASTEMPTY=1 marker).
-//   2. A single ISLAST=1 compressed metablock that emits the entire
-//      payload as literals coded with a complex-form Huffman code
-//      (no LZ77 yet — a single insert-and-copy command emits MLEN
-//      literals, the copy step is suppressed because the metablock
-//      ends as soon as the insert step reaches MLEN per RFC 7932
-//      §4 / our own `run_commands` decoder loop).
-fn pick_smaller_brotli_stream(bytes: BitArray, total: Int) -> BitArray {
   build_uncompressed_stream(bytes, total)
   |> pick_smaller(build_compressed_literals_stream(bytes, total))
   |> pick_smaller(build_lz77_compressed_stream(bytes, total))
+  |> Ok
 }
 
 fn pick_smaller(best: BitArray, candidate: Option(BitArray)) -> BitArray {

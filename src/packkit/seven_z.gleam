@@ -2763,7 +2763,12 @@ fn maybe_wrap_aes_chain_error(
       let original = case err {
         archive.InvalidData(message:) -> message
         archive.Unsupported(feature:) -> feature
-        other -> inspect(other)
+        archive.EntryRejected(..)
+        | archive.LimitExceeded(..)
+        | archive.FieldOverflow(..)
+        | archive.CommentUnsupported(..)
+        | archive.FormatMismatch(..)
+        | archive.CodecFailed(..) -> inspect(err)
       }
       archive.InvalidData(
         message: "7z AES decrypt produced invalid plaintext for the "

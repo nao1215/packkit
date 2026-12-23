@@ -63,13 +63,9 @@ const huffman_max_tree_depth: Int = 11
 // description never amortises below a few hundred input bytes.
 const huffman_min_input_size: Int = 64
 
-/// Encode `bytes` as a Zstandard frame.  The encoder picks the
-/// cheapest of `Raw_Block` and `RLE_Block` per chunk — a chunk that
-/// repeats a single byte collapses to a 1-byte RLE payload — so
-/// inputs like `repeat('A', N)` compress, but mixed input still
-/// passes through as raw bytes.  No LZ77 or Huffman compression yet,
-/// no content checksum.  Output is a valid Zstandard frame any
-/// conforming decoder can read.
+/// Encode `bytes` as a Zstandard frame without a content checksum.  The
+/// input is cut into chunks of at most 16 383 bytes, and each chunk is
+/// stored in the smallest of the block forms `pick_best_block` tries.
 pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
   let size = bit_array.byte_size(bytes)
   use header <- result.try(frame_header_for_size(size))
@@ -153,9 +149,6 @@ fn emit_raw_blocks_loop(
   case remaining_size {
     0 -> acc
     n -> {
-      // Cap each chunk to the Huffman-eligible 1 KiB size whenever the
-      // remaining input is big enough that splitting helps; otherwise
-      // fall back to the 128 KiB raw/RLE chunk size.
       let chunk_size = int.min(n, max_block_chunk)
       let is_last = chunk_size == n
       let #(chunk, rest) = bytes.split_at(remaining_bytes, chunk_size)
@@ -169,13 +162,9 @@ fn emit_raw_blocks_loop(
   }
 }
 
-/// Encode one ≤ 1 KiB chunk and return whichever block representation
-/// is the smallest: Raw, RLE (when the chunk is one repeating byte),
-/// or a Compressed_Block whose Literals_Section is Huffman-coded.
-/// The Sequences_Section always carries `Number_of_Sequences = 0` so
-/// literals ARE the output — no LZ77, no sequences.  Picking the
-/// smallest of the three keeps the encoder strictly non-regressing on
-/// uncompressible payloads.
+/// Encode one chunk and return the smallest block representation: Raw,
+/// RLE (when the chunk is one repeating byte), a Compressed_Block of
+/// Huffman-coded literals, or a Compressed_Block of LZ77 sequences.
 fn pick_best_block(
   chunk: BitArray,
   chunk_size: Int,
@@ -517,45 +506,36 @@ const fse_weight_max_body: Int = 127
 /// cap imposed by the 1-byte tree-description header (so the chunk
 /// will fall back to Raw / RLE).
 fn try_serialize_huffman_tree_fse(serialized: List(Int)) -> Option(BitArray) {
-  case list.length(serialized) < 2 {
+  let body = fse_encode_weight_stream(serialized)
+  let body_size = bit_array.byte_size(body)
+  case body_size > fse_weight_max_body {
     True -> None
-    False ->
-      case fse_encode_weight_stream(serialized) {
-        Error(_) -> None
-        Ok(body) -> {
-          let body_size = bit_array.byte_size(body)
-          case body_size == 0 || body_size > fse_weight_max_body {
-            True -> None
-            False -> Some(<<body_size, body:bits>>)
-          }
-        }
-      }
+    False -> Some(<<body_size, body:bits>>)
   }
 }
 
-fn fse_encode_weight_stream(weights: List(Int)) -> Result(BitArray, Nil) {
-  let total = list.length(weights)
-  let counts = huf.count_symbols(weights)
+fn fse_encode_weight_stream(weights: List(Int)) -> BitArray {
+  let #(state_table, description) =
+    build_fse_table(huf.count_symbols(weights), fse_weight_accuracy_log)
+  bit_array.concat([
+    description,
+    encode_fse_weight_bitstream(weights, state_table),
+  ])
+}
+
+// Builds the FSE table for the symbols in `counts`, which must not be
+// empty, and the distribution header that describes it.
+fn build_fse_table(
+  counts: dict.Dict(Int, Int),
+  accuracy_log: Int,
+) -> #(dict.Dict(Int, fse.StateEntry), BitArray) {
   let max_used = highest_used_symbol(counts)
-  case max_used < 0 {
-    True -> Error(Nil)
-    False ->
-      case normalize_counts(counts, total, max_used, fse_weight_table_size) {
-        Error(_) -> Error(Nil)
-        Ok(normalized) -> {
-          let header =
-            encode_fse_dist_header(
-              normalized,
-              max_used,
-              fse_weight_accuracy_log,
-            )
-          let state_table =
-            fse.build_state_table(normalized, fse_weight_accuracy_log)
-          let bitstream = encode_fse_weight_bitstream(weights, state_table)
-          Ok(bit_array.concat([header, bitstream]))
-        }
-      }
-  }
+  let normalized =
+    normalize_counts(counts, max_used, int.bitwise_shift_left(1, accuracy_log))
+  #(
+    fse.build_state_table(normalized, accuracy_log),
+    encode_fse_dist_header(normalized, max_used, accuracy_log),
+  )
 }
 
 fn find_largest_count_index(counts: dict.Dict(Int, Int), max_used: Int) -> Int {
@@ -1360,24 +1340,27 @@ fn smallest_state_in(
 // covers the inverse lookup; reuse it instead of duplicating.
 
 /// Encode the FSE sequence bitstream using the supplied per-alphabet
-/// encoder lookups and accuracy logs.  Emits the bits in reverse
+/// state tables and accuracy logs.  Emits the bits in reverse
 /// decoder-read order so the resulting backward bitstream finalises
 /// with the standard "highest-set-bit of the last byte" marker.
 /// `seq_codes` is the forward-order list produced by
 /// `compute_seq_codes` (which already integrates rep-offset
 /// collapsing).
-fn encode_seq_fse_with_tables(
+fn encode_seq_bitstream(
   seq_codes: List(#(Int, Int, Int, Int, Int, Int)),
-  ll_slots: dict.Dict(Int, List(FseEncSlot)),
-  of_slots: dict.Dict(Int, List(FseEncSlot)),
-  ml_slots: dict.Dict(Int, List(FseEncSlot)),
-  ll_log: Int,
-  of_log: Int,
-  ml_log: Int,
+  ll: #(dict.Dict(Int, fse.StateEntry), Int),
+  of: #(dict.Dict(Int, fse.StateEntry), Int),
+  ml: #(dict.Dict(Int, fse.StateEntry), Int),
 ) -> BitArray {
+  let #(ll_table, ll_log) = ll
+  let #(of_table, of_log) = of
+  let #(ml_table, ml_log) = ml
   let ll_size = int.bitwise_shift_left(1, ll_log)
   let of_size = int.bitwise_shift_left(1, of_log)
   let ml_size = int.bitwise_shift_left(1, ml_log)
+  let ll_slots = build_enc_slots(ll_table, ll_size)
+  let of_slots = build_enc_slots(of_table, of_size)
+  let ml_slots = build_enc_slots(ml_table, ml_size)
   let reversed = list.reverse(seq_codes)
   case reversed {
     [] -> <<>>
@@ -1426,91 +1409,45 @@ fn encode_seq_fse_with_tables(
   }
 }
 
-/// Predefined_Mode sequence section: count bytes, mode byte 0x00,
-/// FSE bitstream against the three predefined distributions.
-fn build_seq_section_predefined(
-  count_bytes: BitArray,
-  seq_codes: List(#(Int, Int, Int, Int, Int, Int)),
-) -> BitArray {
-  let ll_table = fse.predefined_literal_length_table()
-  let of_table = fse.predefined_offset_table()
-  let ml_table = fse.predefined_match_length_table()
-  let ll_log = fse.predefined_literal_length_log()
-  let of_log = fse.predefined_offset_log()
-  let ml_log = fse.predefined_match_length_log()
-  let ll_slots = build_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
-  let of_slots = build_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
-  let ml_slots = build_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
-  let seq_bitstream =
-    encode_seq_fse_with_tables(
-      seq_codes,
-      ll_slots,
-      of_slots,
-      ml_slots,
-      ll_log,
-      of_log,
-      ml_log,
-    )
-  bit_array.concat([count_bytes, <<0x00>>, seq_bitstream])
-}
-
 // --- FSE_Compressed_Mode for all three sequence alphabets -----------
 
-/// Try to encode the sequence section using FSE_Compressed_Mode for
-/// LL/OF/ML.  Returns `None` when normalisation fails for any of the
-/// three alphabets — the caller falls back to Predefined_Mode.
+/// Encode the sequence section using FSE_Compressed_Mode for LL/OF/ML.
 fn build_seq_section_fse_compressed(
   count_bytes: BitArray,
   seq_codes: List(#(Int, Int, Int, Int, Int, Int)),
-) -> Option(BitArray) {
+) -> BitArray {
   let #(ll_counts, of_counts, ml_counts) =
     tally_seq_alphabets(seq_codes, dict.new(), dict.new(), dict.new())
-  let total = list.length(seq_codes)
-  case
-    prep_alphabet(ll_counts, total, alphabet_max_log(SeqAlphabetLl)),
-    prep_alphabet(of_counts, total, alphabet_max_log(SeqAlphabetOf)),
-    prep_alphabet(ml_counts, total, alphabet_max_log(SeqAlphabetMl))
-  {
-    Ok(#(ll_norm, ll_log, ll_desc)),
-      Ok(#(of_norm, of_log, of_desc)),
-      Ok(#(ml_norm, ml_log, ml_desc))
-    -> {
-      let ll_table = fse.build_state_table(ll_norm, ll_log)
-      let of_table = fse.build_state_table(of_norm, of_log)
-      let ml_table = fse.build_state_table(ml_norm, ml_log)
-      let ll_slots =
-        build_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
-      let of_slots =
-        build_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
-      let ml_slots =
-        build_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
-      let bitstream =
-        encode_seq_fse_with_tables(
-          seq_codes,
-          ll_slots,
-          of_slots,
-          ml_slots,
-          ll_log,
-          of_log,
-          ml_log,
-        )
-      // Mode byte: bits 7-6 = LL_mode, 5-4 = OF_mode, 3-2 = ML_mode,
-      // 1-0 = reserved (must be 0).  All three at FSE_Compressed_Mode
-      // (value 2) yields `0b10_10_10_00` = 0xA8.
-      let mode_byte = <<0xA8>>
-      Some(
-        bit_array.concat([
-          count_bytes,
-          mode_byte,
-          ll_desc,
-          of_desc,
-          ml_desc,
-          bitstream,
-        ]),
-      )
-    }
-    _, _, _ -> None
-  }
+  let #(ll, ll_description) = build_seq_table(ll_counts, SeqAlphabetLl)
+  let #(of, of_description) = build_seq_table(of_counts, SeqAlphabetOf)
+  let #(ml, ml_description) = build_seq_table(ml_counts, SeqAlphabetMl)
+  bit_array.concat([
+    count_bytes,
+    // Mode byte: bits 7-6 = LL_mode, 5-4 = OF_mode, 3-2 = ML_mode,
+    // 1-0 = reserved (must be 0).  All three at FSE_Compressed_Mode
+    // (value 2) yields `0b10_10_10_00` = 0xA8.
+    <<0xA8>>,
+    ll_description,
+    of_description,
+    ml_description,
+    encode_seq_bitstream(seq_codes, ll, of, ml),
+  ])
+}
+
+// The state table with its accuracy log, and the description of it.  The
+// log is the smallest one with a state for every symbol of the alphabet in
+// use, up to the RFC cap.
+fn build_seq_table(
+  counts: dict.Dict(Int, Int),
+  alphabet: SeqAlphabet,
+) -> #(#(dict.Dict(Int, fse.StateEntry), Int), BitArray) {
+  let log =
+    pick_accuracy_log(
+      highest_used_symbol(counts) + 1,
+      alphabet_max_log(alphabet),
+    )
+  let #(table, description) = build_fse_table(counts, log)
+  #(#(table, log), description)
 }
 
 fn tally_seq_alphabets(
@@ -1534,41 +1471,6 @@ fn bump_count(d: dict.Dict(Int, Int), key: Int) -> Int {
   case dict.get(d, key) {
     Ok(v) -> v + 1
     Error(_) -> 1
-  }
-}
-
-// Prepare a single alphabet for FSE_Compressed_Mode emission.
-// Returns `(normalized, accuracy_log, description_bytes)`
-// or Error if the alphabet won't fit (single-symbol alphabets are
-// rejected — they're better served by RLE_Mode, which this encoder
-// doesn't emit yet, so they slip back to Predefined_Mode through
-// the caller's `None` fallback).
-fn prep_alphabet(
-  counts: dict.Dict(Int, Int),
-  total: Int,
-  max_log: Int,
-) -> Result(#(List(Int), Int, BitArray), Nil) {
-  let max_used = highest_used_symbol(counts)
-  case max_used < 0 {
-    True -> Error(Nil)
-    False -> {
-      // Pick the smallest accuracy_log that has enough state slots
-      // for the alphabet (>= max_used + 1 entries) but not larger
-      // than the RFC cap.
-      let log = pick_accuracy_log(max_used + 1, max_log)
-      let table_size = int.bitwise_shift_left(1, log)
-      case normalize_counts(counts, total, max_used, table_size) {
-        Error(_) -> Error(Nil)
-        Ok(norm) -> {
-          let desc = encode_fse_dist_header(norm, max_used, log)
-          // Reject pathological single-state distributions where
-          // every symbol collapsed onto one position — accuracy_log
-          // must be >= 5 to satisfy the 4-bit `accuracy_log - 5`
-          // header field, and we already enforce that above.
-          Ok(#(norm, log, desc))
-        }
-      }
-    }
   }
 }
 
@@ -1596,29 +1498,13 @@ fn highest_used_symbol(counts: dict.Dict(Int, Int)) -> Int {
 // any input symbol.
 fn normalize_counts(
   counts: dict.Dict(Int, Int),
-  total: Int,
   max_used: Int,
   table_size: Int,
-) -> Result(List(Int), Nil) {
-  case total {
-    0 -> Error(Nil)
-    _ -> {
-      let raw =
-        build_floor_normalized(counts, total, table_size, 0, max_used, [])
-      let sum = int.sum(raw)
-      let diff = table_size - sum
-      case diff {
-        0 -> Ok(raw)
-        _ -> {
-          let idx = find_largest_count_index(counts, max_used)
-          case idx < 0 {
-            True -> Error(Nil)
-            False -> Ok(adjust_normalized_at(raw, idx, diff, 0, []))
-          }
-        }
-      }
-    }
-  }
+) -> List(Int) {
+  let total = int.sum(dict.values(counts))
+  let raw = build_floor_normalized(counts, total, table_size, 0, max_used, [])
+  let largest = find_largest_count_index(counts, max_used)
+  adjust_normalized_at(raw, largest, table_size - int.sum(raw), 0, [])
 }
 
 fn build_floor_normalized(
@@ -1735,61 +1621,46 @@ fn encode_sequences_count(num: Int) -> BitArray {
 }
 
 /// Try emitting `chunk` as a Compressed_Block with LZ77 sequences.
-/// Returns None when sequences would not improve over the literals-
-/// only (Huffman) path — i.e. when the match finder finds no matches
-/// or when the resulting block grows past `huffman_max_block_compressed`.
+/// Returns None when the match finder finds no matches.
 fn try_sequences_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
 ) -> Option(BitArray) {
   let #(sequences, literals) = build_zstd_sequences(chunk, chunk_size)
+  use <- bool.guard(when: sequences == [], return: None)
   let num_sequences = list.length(sequences)
-  case num_sequences {
-    0 -> None
-    _ -> {
-      let literals_size = bit_array.byte_size(literals)
-      let literals_section =
-        encode_literals_section_choice(literals, literals_size)
-      let count_bytes = encode_sequences_count(num_sequences)
-      let seq_codes = compute_seq_codes(sequences, #(1, 4, 8), [])
-      // Always available — Predefined_Mode produces a small, fixed
-      // header and works for every input.
-      let pre_section = build_seq_section_predefined(count_bytes, seq_codes)
-      // FSE_Compressed_Mode adds its own table descriptions to the
-      // section; only worth trying when there are enough sequences
-      // to amortise the ~10-30 byte description cost.
-      let sequence_section = case num_sequences >= 32 {
-        True ->
-          case build_seq_section_fse_compressed(count_bytes, seq_codes) {
-            Some(fse_section) ->
-              case
-                bit_array.byte_size(fse_section)
-                < bit_array.byte_size(pre_section)
-              {
-                True -> fse_section
-                False -> pre_section
-              }
-            None -> pre_section
-          }
-        False -> pre_section
-      }
-      let block_body = bit_array.concat([literals_section, sequence_section])
-      let block_body_size = bit_array.byte_size(block_body)
-      // The block-header size field is 21 bits — comfortably large
-      // for any chunk our caller produces (≤ 16 KiB).
-      case block_body_size >= int.bitwise_shift_left(1, 20) {
-        True -> None
-        False ->
-          Some(
-            bit_array.concat([
-              block_header(block_body_size, 2, is_last),
-              block_body,
-            ]),
-          )
-      }
-    }
+  let literals_section =
+    encode_literals_section_choice(literals, bit_array.byte_size(literals))
+  let count_bytes = encode_sequences_count(num_sequences)
+  let seq_codes = compute_seq_codes(sequences, #(1, 4, 8), [])
+  // Predefined_Mode has a mode byte of 0 and no table descriptions, and
+  // works for every input.
+  let predefined =
+    bit_array.concat([
+      count_bytes,
+      <<0x00>>,
+      encode_seq_bitstream(
+        seq_codes,
+        predefined_for(SeqAlphabetLl),
+        predefined_for(SeqAlphabetOf),
+        predefined_for(SeqAlphabetMl),
+      ),
+    ])
+  // FSE_Compressed_Mode adds its own table descriptions to the section;
+  // only worth trying when there are enough sequences to amortise the
+  // ~10-30 byte description cost.
+  let fse_compressed = case num_sequences >= 32 {
+    True -> Some(build_seq_section_fse_compressed(count_bytes, seq_codes))
+    False -> None
   }
+  let block_body =
+    bit_array.concat([
+      literals_section,
+      pick_smallest([Some(predefined), fse_compressed]),
+    ])
+  let header = block_header(bit_array.byte_size(block_body), 2, is_last)
+  Some(<<header:bits, block_body:bits>>)
 }
 
 // Pick the cheapest literals-section representation for the given

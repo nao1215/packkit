@@ -838,17 +838,10 @@ fn read_u32_be(bytes: BitArray) -> Result(#(Int, BitArray), codec.CodecError) {
   }
 }
 
-// -- LZMA1 literal-only encoder ----------------------------------------
+// -- LZMA1 range coder and literals for the encoder ----------------------
 //
-// The encoder is a mirror of the decoder's range coder and literal
-// path: every input byte is emitted as an LZMA literal (no LZ77 match
-// search), which produces a stream that any conforming LZMA1 decoder
-// accepts.  The compression ratio is roughly 1.125x (8 bits of literal
-// + 1 is_match bit per input byte before adaptive probability
-// updates kick in), but the encoder is small enough to be obviously
-// correct and unblocks the ZIP method-14 and 7z encoders that wrap an
-// LZMA1 byte stream.  A future revision can plug in a hash-chain
-// match finder without changing this surface.
+// The range coder and literal path mirror the decoder's.
+// `encode_with_lz77` below drives them.
 
 const range_init: Int = 0xFFFFFFFF
 
