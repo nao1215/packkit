@@ -192,7 +192,11 @@ pub fn encode(
     None -> <<>>
   }
   let comment_size = bit_array.byte_size(comment_bytes)
-  use _ <- result.try(check_u16(comment_size, "archive_comment_length"))
+  use _ <- result.try(check_range(
+    comment_size,
+    u16_max,
+    "archive_comment_length",
+  ))
 
   // Decide whether the EOCD record needs Zip64 extensions.  Any of:
   //  * total entry count > 65535
@@ -283,26 +287,13 @@ const u16_max: Int = 0xFFFF
 
 const u32_max: Int = 0xFFFFFFFF
 
-fn check_u16(value: Int, field: String) -> Result(Nil, archive.ArchiveError) {
-  case value < 0 || value > u16_max {
-    True ->
-      Error(archive.FieldOverflow(
-        field: "zip " <> field,
-        value: value,
-        max: u16_max,
-      ))
-    False -> Ok(Nil)
-  }
-}
-
-fn check_u32(value: Int, field: String) -> Result(Nil, archive.ArchiveError) {
-  case value < 0 || value > u32_max {
-    True ->
-      Error(archive.FieldOverflow(
-        field: "zip " <> field,
-        value: value,
-        max: u32_max,
-      ))
+fn check_range(
+  value: Int,
+  max: Int,
+  field: String,
+) -> Result(Nil, archive.ArchiveError) {
+  case value < 0 || value > max {
+    True -> Error(archive.FieldOverflow(field: "zip " <> field, value:, max:))
     False -> Ok(Nil)
   }
 }
@@ -449,17 +440,21 @@ fn encode_entry(
 
   // CRC32 and external attributes never need Zip64 — they're 32-bit
   // values per spec.
-  use _ <- result.try(check_u32(crc, "crc32"))
+  use _ <- result.try(check_range(crc, u32_max, "crc32"))
 
   let mode = value.mode
   let external_attrs = case is_directory {
     True -> int.bitwise_or(external_attr_dir, int.bitwise_shift_left(mode, 16))
     False -> int.bitwise_shift_left(mode, 16)
   }
-  use _ <- result.try(check_u32(external_attrs, "external_attributes"))
-  use _ <- result.try(check_u32(value.modified_at, "modified_at"))
-  use _ <- result.try(check_u32(value.user_id, "uid"))
-  use _ <- result.try(check_u32(value.group_id, "gid"))
+  use _ <- result.try(check_range(
+    external_attrs,
+    u32_max,
+    "external_attributes",
+  ))
+  use _ <- result.try(check_range(value.modified_at, u32_max, "modified_at"))
+  use _ <- result.try(check_range(value.user_id, u32_max, "uid"))
+  use _ <- result.try(check_range(value.group_id, u32_max, "gid"))
 
   // Decide whether the per-entry record needs a Zip64 extra field.
   // The local file header carries comp_size + uncomp_size; if either

@@ -345,17 +345,7 @@ fn huffman_table(
 ) -> Option(#(BitArray, dict.Dict(Int, #(Int, Int)))) {
   let freqs = huf.count_bytes(chunk)
   use <- bool.guard(when: dict.size(freqs) < 2, return: None)
-  let lengths =
-    dict.to_list(freqs)
-    |> list.map(fn(pair) { #(pair.1, pair.0) })
-    |> list.sort(fn(a, b) {
-      case int.compare(a.0, b.0) {
-        order.Eq -> int.compare(a.1, b.1)
-        other -> other
-      }
-    })
-    |> huf.code_lengths
-    |> huf.length_list(256)
+  let lengths = huf.length_list_from_counts(freqs, 256)
   let max_bits = list.fold(lengths, 0, int.max)
   use <- bool.guard(when: max_bits > huffman_max_tree_depth, return: None)
   use tree_bytes <- option.map(serialize_huffman_tree(lengths, max_bits))
@@ -404,25 +394,6 @@ fn assign_codes_loop(
         dict.insert(acc, sym, #(code, len)),
       )
     }
-  }
-}
-
-fn trim_trailing_zero_weights(
-  reversed: List(Int),
-  acc: List(Int),
-) -> List(Int) {
-  case reversed, acc {
-    [], _ -> acc
-    [0, ..rest], [] -> trim_trailing_zero_weights(rest, [])
-    [head, ..rest], _ -> trim_trailing_zero_weights(rest, [head, ..acc])
-  }
-}
-
-fn drop_last_weight(weights: List(Int), acc: List(Int)) -> List(Int) {
-  case weights {
-    [] -> list.reverse(acc)
-    [_last] -> list.reverse(acc)
-    [head, ..rest] -> drop_last_weight(rest, [head, ..acc])
   }
 }
 
@@ -989,9 +960,10 @@ fn serialize_huffman_tree(
         _ -> max_bits + 1 - l
       }
     })
-  let trimmed = trim_trailing_zero_weights(list.reverse(weights), [])
-  let serialized = drop_last_weight(trimmed, [])
-  let num_serialized = list.length(serialized)
+  // The decoder derives the last weight, so it is left out.
+  let trimmed = huf.trim_trailing_zeros(weights)
+  let num_serialized = list.length(trimmed) - 1
+  let serialized = list.take(trimmed, num_serialized)
   case num_serialized <= 127 {
     True -> {
       let header_byte = 127 + num_serialized
@@ -2890,7 +2862,7 @@ fn decode_fse_distribution(
       case previous_is_zero {
         True -> {
           use #(extra, reader) <- result.try(read_zero_rle(reader, 0, label))
-          let acc = fse.prepend_zeros(extra, acc)
+          let acc = bytes.prepend_copies(0, extra, acc)
           decode_fse_distribution(
             reader,
             remaining,

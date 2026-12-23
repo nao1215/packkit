@@ -21,7 +21,6 @@ import gleam/bool
 import gleam/dict
 import gleam/int
 import gleam/list
-import gleam/order
 import gleam/result
 import packkit/codec
 import packkit/internal/bytes
@@ -190,36 +189,14 @@ type Tree {
 }
 
 fn build_tree(lengths: List(Int)) -> Result(Tree, codec.CodecError) {
-  let max_sym = find_max_symbol(lengths, 0, -1)
   let counts = count_lengths(lengths)
-  use _ <- result.try(validate_counts(counts, 0, 1, 0))
-  let symbols = sort_symbols_by_length(lengths)
-  let counts_normalized = case
-    list.length(symbols) == 1,
-    list_get(counts, 1, 0) == 1
-  {
-    True, True -> set_index(counts, 1, 2)
-    _, _ -> counts
-  }
-  let symbols_normalized = case list.length(symbols) == 1 {
-    True -> [single_symbol(symbols), max_sym + 1]
-    False -> symbols
-  }
-  Ok(Tree(counts: counts_normalized, symbols: symbols_normalized))
-}
-
-fn single_symbol(symbols: List(Int)) -> Int {
-  case symbols {
-    [head, ..] -> head
-    [] -> 0
-  }
-}
-
-fn find_max_symbol(lengths: List(Int), index: Int, best: Int) -> Int {
-  case lengths {
-    [] -> best
-    [0, ..rest] -> find_max_symbol(rest, index + 1, best)
-    [_, ..rest] -> find_max_symbol(rest, index + 1, index)
+  use _ <- result.map(validate_counts(counts, 0, 1, 0))
+  case sort_symbols_by_length(lengths), list_get(counts, 1, 0) {
+    // A lone 1-bit code is completed with an unused symbol after it.
+    [symbol], 1 ->
+      Tree(counts: set_index(counts, 1, 2), symbols: [symbol, symbol + 1])
+    [symbol], _ -> Tree(counts:, symbols: [symbol, symbol + 1])
+    symbols, _ -> Tree(counts:, symbols:)
   }
 }
 
@@ -548,7 +525,7 @@ fn decode_length_run(
               message: "code-length run exceeds declared total",
             )),
           )
-          let updated = repeat_value(previous, count, acc)
+          let updated = bytes.prepend_copies(previous, count, acc)
           decode_length_run(
             reader,
             tree,
@@ -567,7 +544,7 @@ fn decode_length_run(
               message: "zero-run symbol exceeds declared total",
             )),
           )
-          let updated = repeat_value(0, count, acc)
+          let updated = bytes.prepend_copies(0, count, acc)
           decode_length_run(reader, tree, total, produced + count, updated, 0)
         }
         _ -> {
@@ -579,7 +556,7 @@ fn decode_length_run(
               message: "long zero-run exceeds declared total",
             )),
           )
-          let updated = repeat_value(0, count, acc)
+          let updated = bytes.prepend_copies(0, count, acc)
           decode_length_run(reader, tree, total, produced + count, updated, 0)
         }
       }
@@ -587,18 +564,11 @@ fn decode_length_run(
   }
 }
 
-fn repeat_value(value: Int, count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> repeat_value(value, count - 1, [value, ..acc])
-  }
-}
-
 fn pad_to_length(values: List(Int), target: Int) -> List(Int) {
   let current = list.length(values)
   case current >= target {
     True -> values
-    False -> list.append(values, repeat_value(0, target - current, []))
+    False -> list.append(values, list.repeat(0, target - current))
   }
 }
 
@@ -997,26 +967,7 @@ fn write_fixed_distance_code(writer: Writer, symbol: Int) -> Writer {
 }
 
 fn write_huffman_code(writer: Writer, code: Int, length: Int) -> Writer {
-  write_bits(writer, reverse_bits(code, length), length)
-}
-
-fn reverse_bits(value: Int, count: Int) -> Int {
-  reverse_bits_loop(value, count, 0)
-}
-
-fn reverse_bits_loop(value: Int, count: Int, acc: Int) -> Int {
-  case count {
-    0 -> acc
-    _ ->
-      reverse_bits_loop(
-        int.bitwise_shift_right(value, 1),
-        count - 1,
-        int.bitwise_or(
-          int.bitwise_shift_left(acc, 1),
-          int.bitwise_and(value, 1),
-        ),
-      )
-  }
+  write_bits(writer, huf.reverse_bits(code, length), length)
 }
 
 // -- bit writer ----------------------------------------------------------
@@ -1277,9 +1228,6 @@ fn bump(freqs: dict.Dict(Int, Int), symbol: Int) -> dict.Dict(Int, Int) {
 
 // -- Huffman code lengths -----------------------------------------------
 //
-// Symbols with equal frequencies are ordered by number, so the code only
-// depends on the frequencies.
-
 /// Build code lengths for an alphabet of `alphabet_size` symbols given
 /// the frequencies of the symbols that occur, of which there must be at
 /// least one.  The other symbols get length 0.  Returns `Error(Nil)` when the natural Huffman tree would exceed `max_len`
@@ -1289,17 +1237,7 @@ fn huffman_code_lengths(
   alphabet_size: Int,
   max_len: Int,
 ) -> Result(List(Int), Nil) {
-  let lengths =
-    dict.to_list(freqs)
-    |> list.map(fn(pair) { #(pair.1, pair.0) })
-    |> list.sort(fn(a, b) {
-      case int.compare(a.0, b.0) {
-        order.Eq -> int.compare(a.1, b.1)
-        other -> other
-      }
-    })
-    |> huf.code_lengths
-    |> huf.length_list(alphabet_size)
+  let lengths = huf.length_list_from_counts(freqs, alphabet_size)
   case list.fold(lengths, 0, int.max) > max_len {
     True -> Error(Nil)
     False -> Ok(lengths)

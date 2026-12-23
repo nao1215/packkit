@@ -25,6 +25,7 @@ import gleam/int
 import gleam/list
 import gleam/order
 import gleam/result
+import packkit/internal/bytes
 import packkit/internal/fse
 
 /// Errors that can surface while decoding a Huffman literal block.
@@ -596,7 +597,7 @@ fn decode_distribution_counts(
   case previous_is_zero {
     True -> {
       use #(extra, reader) <- result.try(read_zero_repeat(reader, 0))
-      let acc = fse.prepend_zeros(extra, acc)
+      let acc = bytes.prepend_copies(0, extra, acc)
       decode_distribution_counts(
         reader,
         remaining,
@@ -687,6 +688,25 @@ fn count_symbols_loop(
   }
 }
 
+/// Builds the code length of every symbol below `alphabet_size` from the
+/// `counts` of the symbols that occur. Equal counts are ordered by symbol,
+/// so the lengths depend on nothing but the counts.
+pub fn length_list_from_counts(
+  counts: dict.Dict(Int, Int),
+  alphabet_size: Int,
+) -> List(Int) {
+  dict.to_list(counts)
+  |> list.map(fn(pair) { #(pair.1, pair.0) })
+  |> list.sort(fn(a, b) {
+    case int.compare(a.0, b.0) {
+      order.Eq -> int.compare(a.1, b.1)
+      other -> other
+    }
+  })
+  |> code_lengths
+  |> length_list(alphabet_size)
+}
+
 type Node {
   Leaf(symbol: Int)
   Branch(left: Node, right: Node)
@@ -715,12 +735,8 @@ fn insert_node(
   nodes: List(#(Int, Node)),
 ) -> List(#(Int, Node)) {
   case nodes {
-    [] -> [item]
-    [head, ..rest] ->
-      case item.0 <= head.0 {
-        True -> [item, ..nodes]
-        False -> [head, ..insert_node(item, rest)]
-      }
+    [head, ..rest] if item.0 > head.0 -> [head, ..insert_node(item, rest)]
+    _ -> [item, ..nodes]
   }
 }
 
@@ -744,22 +760,23 @@ pub fn length_list(
   lengths: dict.Dict(Int, Int),
   alphabet_size: Int,
 ) -> List(Int) {
-  length_list_loop(lengths, alphabet_size - 1, [])
+  length_list_loop(lengths, alphabet_size, [])
 }
 
 fn length_list_loop(
   lengths: dict.Dict(Int, Int),
-  symbol: Int,
+  remaining: Int,
   acc: List(Int),
 ) -> List(Int) {
-  case symbol < 0 {
-    True -> acc
-    False -> {
+  case remaining {
+    0 -> acc
+    _ -> {
+      let symbol = remaining - 1
       let length = case dict.get(lengths, symbol) {
         Ok(length) -> length
         Error(Nil) -> 0
       }
-      length_list_loop(lengths, symbol - 1, [length, ..acc])
+      length_list_loop(lengths, symbol, [length, ..acc])
     }
   }
 }
@@ -797,4 +814,32 @@ fn assign_codes(
       )
     }
   }
+}
+
+/// Reverses the low `count` bits of `value`, for the formats that write a
+/// code from its top bit into an LSB-first bit stream.
+pub fn reverse_bits(value: Int, count: Int) -> Int {
+  reverse_bits_loop(value, count, 0)
+}
+
+fn reverse_bits_loop(value: Int, count: Int, acc: Int) -> Int {
+  case count {
+    0 -> acc
+    _ ->
+      reverse_bits_loop(
+        int.bitwise_shift_right(value, 1),
+        count - 1,
+        int.bitwise_or(
+          int.bitwise_shift_left(acc, 1),
+          int.bitwise_and(value, 1),
+        ),
+      )
+  }
+}
+
+/// Drops the zeros at the end of `lengths`.
+pub fn trim_trailing_zeros(lengths: List(Int)) -> List(Int) {
+  list.reverse(lengths)
+  |> list.drop_while(fn(length) { length == 0 })
+  |> list.reverse
 }

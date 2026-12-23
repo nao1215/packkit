@@ -719,7 +719,7 @@ fn flush_run(
           actual: out_len + pending,
         )),
       )
-      let out_rev = repeat_prepend(front, pending, out_rev)
+      let out_rev = bytes.prepend_copies(front, pending, out_rev)
       Ok(#(out_rev, out_len + pending))
     }
   }
@@ -739,13 +739,6 @@ fn emit_byte(
     )),
   )
   Ok(#([byte, ..out_rev], out_len + 1))
-}
-
-fn repeat_prepend(value: Int, count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> repeat_prepend(value, count - 1, [value, ..acc])
-  }
 }
 
 fn mtf_pick_byte(
@@ -971,7 +964,7 @@ fn rle1_decode_loop(
       }
       case run == 4 {
         True -> {
-          let acc = repeat_prepend(last_byte, byte, acc)
+          let acc = bytes.prepend_copies(last_byte, byte, acc)
           rle1_decode_loop(input, index + 1, length, -1, 0, acc)
         }
         False -> {

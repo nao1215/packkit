@@ -240,26 +240,7 @@ fn bw_write_code_msb_first(
 ) -> BitWriter {
   case length {
     0 -> writer
-    _ -> bw_write(writer, reverse_bits(code, length), length)
-  }
-}
-
-fn reverse_bits(value: Int, length: Int) -> Int {
-  reverse_bits_loop(value, length, 0)
-}
-
-fn reverse_bits_loop(value: Int, remaining: Int, acc: Int) -> Int {
-  case remaining {
-    0 -> acc
-    _ ->
-      reverse_bits_loop(
-        int.bitwise_shift_right(value, 1),
-        remaining - 1,
-        int.bitwise_or(
-          int.bitwise_shift_left(acc, 1),
-          int.bitwise_and(value, 1),
-        ),
-      )
+    _ -> bw_write(writer, huf.reverse_bits(code, length), length)
   }
 }
 
@@ -507,24 +488,9 @@ fn rle_encode_lengths(lengths: List(Int)) -> List(RleAtom) {
   // zero entries beyond the last non-zero length would then leak
   // into the next descriptor's bitstream and corrupt the stream,
   // so trim those trailing zeros before encoding.
-  let trimmed = trim_trailing_zeros(lengths)
+  let trimmed = huf.trim_trailing_zeros(lengths)
   let runs = collect_runs(trimmed, [])
   expand_runs(runs, [])
-}
-
-fn trim_trailing_zeros(lengths: List(Int)) -> List(Int) {
-  trim_trailing_zeros_loop(list.reverse(lengths), [])
-}
-
-fn trim_trailing_zeros_loop(
-  rev_lengths: List(Int),
-  acc: List(Int),
-) -> List(Int) {
-  case rev_lengths, acc {
-    [], _ -> acc
-    [0, ..rest], [] -> trim_trailing_zeros_loop(rest, [])
-    [head, ..rest], _ -> trim_trailing_zeros_loop(rest, [head, ..acc])
-  }
 }
 
 fn collect_runs(
@@ -786,16 +752,9 @@ fn expand_counts_to_lengths(
   case counts {
     [] -> list.reverse(acc)
     [head, ..rest] -> {
-      let acc = prepend_copies(depth, head, acc)
+      let acc = bytes.prepend_copies(depth, head, acc)
       expand_counts_to_lengths(rest, depth + 1, acc)
     }
-  }
-}
-
-fn prepend_copies(value: Int, count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> prepend_copies(value, count - 1, [value, ..acc])
   }
 }
 
@@ -2741,7 +2700,7 @@ fn step_context_map_entry(
         code,
         rlemax,
         remaining - reps,
-        prepend_copies(0, reps, acc),
+        bytes.prepend_copies(0, reps, acc),
       )
     }
   }

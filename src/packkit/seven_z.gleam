@@ -2763,7 +2763,7 @@ fn maybe_wrap_aes_chain_error(
       let original = case err {
         archive.InvalidData(message:) -> message
         archive.Unsupported(feature:) -> feature
-        other -> string.inspect(other)
+        other -> inspect(other)
       }
       archive.InvalidData(
         message: "7z AES decrypt produced invalid plaintext for the "
@@ -2772,6 +2772,12 @@ fn maybe_wrap_aes_chain_error(
       )
     }
   }
+}
+
+// The message for the errors without a text of their own has always been
+// the debug form, which differs between the targets.
+fn inspect(value: a) -> String {
+  string.inspect(value)
 }
 
 fn dispatch_coder(

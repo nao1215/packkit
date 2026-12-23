@@ -264,3 +264,11 @@ fn varint_loop(value: Int, acc: BitArray) -> BitArray {
     }
   }
 }
+
+/// Prepends `count` copies of `value` to `acc`.
+pub fn prepend_copies(value: Int, count: Int, acc: List(Int)) -> List(Int) {
+  case count {
+    0 -> acc
+    _ -> prepend_copies(value, count - 1, [value, ..acc])
+  }
+}

@@ -349,14 +349,6 @@ pub fn shrink_threshold(
   }
 }
 
-/// Prepends `count` zeros to `acc`.
-pub fn prepend_zeros(count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> prepend_zeros(count - 1, [0, ..acc])
-  }
-}
-
 /// Pads `counts` with zeros at the end up to `target` counts.
 pub fn pad_distribution(counts: List(Int), target: Int) -> List(Int) {
   list.append(counts, list.repeat(0, target - list.length(counts)))
