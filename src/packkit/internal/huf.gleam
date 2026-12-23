@@ -113,13 +113,16 @@ fn weights_with_implied_last(
   case weight_total {
     0 -> Error(Nil)
     _ -> {
-      let max_bits = high_bit(weight_total) + 1
+      let max_bits = fse.high_bit_position(weight_total) + 1
       let total = int.bitwise_shift_left(1, max_bits)
       let rest = total - weight_total
-      case rest > 0 && int.bitwise_shift_left(1, high_bit(rest)) == rest {
+      case
+        rest > 0
+        && int.bitwise_shift_left(1, fse.high_bit_position(rest)) == rest
+      {
         False -> Error(Nil)
         True -> {
-          let last_weight = high_bit(rest) + 1
+          let last_weight = fse.high_bit_position(rest) + 1
           Ok(#(list.append(weights, [last_weight]), max_bits))
         }
       }
@@ -132,17 +135,6 @@ fn sum_powers(weights: List(Int), acc: Int) -> Int {
     [] -> acc
     [0, ..rest] -> sum_powers(rest, acc)
     [w, ..rest] -> sum_powers(rest, acc + int.bitwise_shift_left(1, w - 1))
-  }
-}
-
-fn high_bit(value: Int) -> Int {
-  high_bit_loop(value, -1)
-}
-
-fn high_bit_loop(value: Int, acc: Int) -> Int {
-  case value {
-    0 -> acc
-    _ -> high_bit_loop(int.bitwise_shift_right(value, 1), acc + 1)
   }
 }
 
@@ -477,10 +469,9 @@ fn lookup_symbol(table: dict.Dict(Int, fse.StateEntry), state: Int) -> Int {
 
 // -- forward bit reader + FSE distribution parser ----------------------
 //
-// Duplicated from `packkit/zstd.gleam` to keep this module
-// independent of the high-level zstd codec.  A future refactor
-// could move the shared FSE distribution parsing into
-// `packkit/internal/fse` and have both callers reuse it.
+// `packkit/internal/zstd` reads its sequence distributions with a reader
+// of its own, because the two behave differently at the end of the input:
+// this one stops consuming, the other one fails on the next read.
 
 type FwdBitReader {
   FwdBitReader(
@@ -580,7 +571,7 @@ fn read_distribution(
       let total = bit_array.byte_size(bytes)
       case bit_array.slice(bytes, bytes_consumed, total - bytes_consumed) {
         Ok(rest) ->
-          Ok(#(pad_distribution(counts, max_symbol + 1), accuracy_log, rest))
+          Ok(#(fse.pad_distribution(counts, max_symbol + 1), accuracy_log, rest))
         Error(_) ->
           Error(HufTruncated(message: "huf: FSE distribution tail truncated"))
       }
@@ -605,7 +596,7 @@ fn decode_distribution_counts(
   case previous_is_zero {
     True -> {
       use #(extra, reader) <- result.try(read_zero_repeat(reader, 0))
-      let acc = prepend_zeros(extra, acc)
+      let acc = fse.prepend_zeros(extra, acc)
       decode_distribution_counts(
         reader,
         remaining,
@@ -620,13 +611,13 @@ fn decode_distribution_counts(
     False -> {
       let #(value, reader) = fwd_peek(reader, bit_count)
       let #(count, bits_consumed) =
-        split_distribution_count(value, threshold, remaining, bit_count)
+        fse.split_distribution_count(value, threshold, remaining, bit_count)
       let reader = fwd_drop(reader, bits_consumed)
       let probability = count - 1
       let abs_prob = int.absolute_value(probability)
       let next_remaining = remaining - abs_prob
       let #(next_threshold, next_bit_count) =
-        shrink_threshold(threshold, bit_count, next_remaining)
+        fse.shrink_threshold(threshold, bit_count, next_remaining)
       decode_distribution_counts(
         reader,
         next_remaining,
@@ -641,39 +632,6 @@ fn decode_distribution_counts(
   }
 }
 
-fn split_distribution_count(
-  value: Int,
-  threshold: Int,
-  remaining: Int,
-  bit_count: Int,
-) -> #(Int, Int) {
-  let max_val = 2 * threshold - 1 - remaining
-  case int.bitwise_and(value, threshold - 1) < max_val {
-    True -> #(int.bitwise_and(value, threshold - 1), bit_count - 1)
-    False -> {
-      let raw = int.bitwise_and(value, 2 * threshold - 1)
-      let adjusted = case raw >= threshold {
-        True -> raw - max_val
-        False -> raw
-      }
-      #(adjusted, bit_count)
-    }
-  }
-}
-
-fn shrink_threshold(
-  threshold: Int,
-  bit_count: Int,
-  remaining: Int,
-) -> #(Int, Int) {
-  use <- bool.guard(when: remaining >= threshold, return: #(
-    threshold,
-    bit_count,
-  ))
-  use <- bool.guard(when: threshold <= 1, return: #(threshold, bit_count))
-  shrink_threshold(threshold / 2, bit_count - 1, remaining)
-}
-
 fn read_zero_repeat(
   reader: FwdBitReader,
   acc: Int,
@@ -682,28 +640,6 @@ fn read_zero_repeat(
   case chunk {
     3 -> read_zero_repeat(reader, acc + 3)
     n -> Ok(#(acc + n, reader))
-  }
-}
-
-fn prepend_zeros(count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> prepend_zeros(count - 1, [0, ..acc])
-  }
-}
-
-fn pad_distribution(counts: List(Int), target: Int) -> List(Int) {
-  let current = list.length(counts)
-  case current >= target {
-    True -> counts
-    False -> list.append(counts, repeat_zeros(target - current, []))
-  }
-}
-
-fn repeat_zeros(n: Int, acc: List(Int)) -> List(Int) {
-  case n {
-    0 -> acc
-    _ -> repeat_zeros(n - 1, [0, ..acc])
   }
 }
 

@@ -604,90 +604,25 @@ fn try_serialize_huffman_tree_fse(serialized: List(Int)) -> Option(BitArray) {
 fn fse_encode_weight_stream(weights: List(Int)) -> Result(BitArray, Nil) {
   let total = list.length(weights)
   let counts = huf.count_symbols(weights)
-  let max_used = highest_used_fse_weight(counts)
+  let max_used = highest_used_symbol(counts)
   case max_used < 0 {
     True -> Error(Nil)
     False ->
-      case normalize_fse_weight_counts(counts, total, max_used) {
+      case normalize_counts(counts, total, max_used, fse_weight_table_size) {
         Error(_) -> Error(Nil)
         Ok(normalized) -> {
-          let header = encode_fse_dist_header(normalized, max_used)
+          let header =
+            encode_fse_dist_header(
+              normalized,
+              max_used,
+              fse_weight_accuracy_log,
+            )
           let state_table =
             fse.build_state_table(normalized, fse_weight_accuracy_log)
           let bitstream = encode_fse_weight_bitstream(weights, state_table)
           Ok(bit_array.concat([header, bitstream]))
         }
       }
-  }
-}
-
-fn highest_used_fse_weight(counts: dict.Dict(Int, Int)) -> Int {
-  dict.fold(counts, -1, fn(acc, sym, count) {
-    case count > 0 && sym > acc {
-      True -> sym
-      False -> acc
-    }
-  })
-}
-
-// Floor-and-give-rest-to-largest normalization.  Sufficient for the
-// weight FSE stream (small alphabet, fits at accuracy_log = 6) — and
-// every used symbol ends up with at least one state slot so the
-// resulting state table can encode any input weight.
-fn normalize_fse_weight_counts(
-  counts: dict.Dict(Int, Int),
-  total: Int,
-  max_used: Int,
-) -> Result(List(Int), Nil) {
-  case total {
-    0 -> Error(Nil)
-    _ -> {
-      let raw = build_floor_normalized(counts, total, 0, max_used, [])
-      let sum = int.sum(raw)
-      let diff = fse_weight_table_size - sum
-      case diff {
-        0 -> Ok(raw)
-        _ -> {
-          let idx = find_largest_count_index(counts, max_used)
-          case idx < 0 {
-            True -> Error(Nil)
-            False -> Ok(adjust_normalized_at(raw, idx, diff, 0, []))
-          }
-        }
-      }
-    }
-  }
-}
-
-fn build_floor_normalized(
-  counts: dict.Dict(Int, Int),
-  total: Int,
-  sym: Int,
-  max_used: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case sym > max_used {
-    True -> list.reverse(acc)
-    False -> {
-      let count = case dict.get(counts, sym) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      let normalized = case count {
-        0 -> 0
-        _ -> {
-          let scaled = count * fse_weight_table_size / total
-          case scaled {
-            0 -> 1
-            v -> v
-          }
-        }
-      }
-      build_floor_normalized(counts, total, sym + 1, max_used, [
-        normalized,
-        ..acc
-      ])
-    }
   }
 }
 
@@ -705,10 +640,7 @@ fn find_largest_loop(
   case sym > max_used {
     True -> best_idx
     False -> {
-      let count = case dict.get(counts, sym) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
+      let count = count_of(counts, sym)
       case count > best_count {
         True -> find_largest_loop(counts, sym + 1, max_used, sym, count)
         False ->
@@ -740,20 +672,14 @@ fn adjust_normalized_at(
   }
 }
 
-// Encode the FSE distribution header as a forward bitstream.
-// Layout: 4 bits accuracy_log - 5, then variable-width per-symbol
-// count codes, then padding to a byte boundary.  Mirrors the decoder
-// in `internal/huf.read_distribution` exactly.
-fn encode_fse_dist_header(normalized: List(Int), max_used: Int) -> BitArray {
-  encode_fse_dist_header_with_log(normalized, max_used, fse_weight_accuracy_log)
-}
-
-/// Generalised distribution-header writer.  `accuracy_log` chooses
-/// the table size (`1 << accuracy_log`) and the 4-bit `accuracy_log
-/// - 5` prefix; the rest mirrors the decoder's symmetric reader
+/// Encode an FSE distribution header as a forward bitstream padded to a
+/// byte boundary.  `accuracy_log` chooses the table size (`1 <<
+/// accuracy_log`) and the 4-bit `accuracy_log - 5` prefix; the rest
+/// mirrors the decoders in `read_fse_distribution` and
+/// `huf.read_distribution`
 /// (variable-width per-symbol counts with the 2-bit zero-run codes
 /// when consecutive symbols have probability 0).
-fn encode_fse_dist_header_with_log(
+fn encode_fse_dist_header(
   normalized: List(Int),
   max_used: Int,
   accuracy_log: Int,
@@ -822,10 +748,7 @@ fn write_dist_loop(
           )
         }
         False -> {
-          let probability = case dict.get(normalized, curr) {
-            Ok(v) -> v
-            Error(_) -> 0
-          }
+          let probability = count_of(normalized, curr)
           let count_wire = probability + 1
           let max_val = 2 * threshold - 1 - remaining
           let #(buf, bits, out) =
@@ -838,13 +761,10 @@ fn write_dist_loop(
               threshold,
               bit_count,
             )
-          let abs_prob = case probability < 0 {
-            True -> -probability
-            False -> probability
-          }
+          let abs_prob = int.absolute_value(probability)
           let new_remaining = remaining - abs_prob
           let #(new_threshold, new_bit_count) =
-            fse_shrink_threshold(threshold, bit_count, new_remaining)
+            fse.shrink_threshold(threshold, bit_count, new_remaining)
           write_dist_loop(
             normalized,
             curr + 1,
@@ -871,10 +791,7 @@ fn count_zero_run_from(
   case pos > max_used {
     True -> acc
     False -> {
-      let v = case dict.get(normalized, pos) {
-        Ok(x) -> x
-        Error(_) -> 0
-      }
+      let v = count_of(normalized, pos)
       case v == 0 {
         True -> count_zero_run_from(normalized, pos + 1, max_used, acc + 1)
         False -> acc
@@ -918,21 +835,6 @@ fn push_count_bits(
   }
 }
 
-fn fse_shrink_threshold(
-  threshold: Int,
-  bit_count: Int,
-  remaining: Int,
-) -> #(Int, Int) {
-  case remaining >= threshold {
-    True -> #(threshold, bit_count)
-    False ->
-      case threshold <= 1 {
-        True -> #(threshold, bit_count)
-        False -> fse_shrink_threshold(threshold / 2, bit_count - 1, remaining)
-      }
-  }
-}
-
 // Push `n` bits of `value` to `buf` (LSB-first into the buffer) and
 // flush any complete bytes that accumulate.
 fn push_bits_unchecked(
@@ -962,58 +864,6 @@ fn pad_to_byte_boundary(buf: Int, bits: Int, out: BitArray) -> BitArray {
 // of encoder states from which that transition is reachable.
 type FseEncSlot {
   FseEncSlot(state_idx: Int, baseline: Int, hi: Int, nb_bits: Int)
-}
-
-fn build_fse_enc_slots(
-  state_table: dict.Dict(Int, fse.StateEntry),
-) -> dict.Dict(Int, List(FseEncSlot)) {
-  build_fse_enc_slots_loop(state_table, 0, fse_weight_table_size, dict.new())
-}
-
-fn build_fse_enc_slots_loop(
-  state_table: dict.Dict(Int, fse.StateEntry),
-  s_idx: Int,
-  table_size: Int,
-  acc: dict.Dict(Int, List(FseEncSlot)),
-) -> dict.Dict(Int, List(FseEncSlot)) {
-  case s_idx >= table_size {
-    True -> acc
-    False -> {
-      let entry = case dict.get(state_table, s_idx) {
-        Ok(e) -> e
-        Error(_) -> fse.StateEntry(symbol: 0, nb_bits: 0, baseline: 0)
-      }
-      let span = int.bitwise_shift_left(1, entry.nb_bits)
-      let slot =
-        FseEncSlot(
-          state_idx: s_idx,
-          baseline: entry.baseline,
-          hi: entry.baseline + span,
-          nb_bits: entry.nb_bits,
-        )
-      let existing = case dict.get(acc, entry.symbol) {
-        Ok(l) -> l
-        Error(_) -> []
-      }
-      build_fse_enc_slots_loop(
-        state_table,
-        s_idx + 1,
-        table_size,
-        dict.insert(acc, entry.symbol, [slot, ..existing]),
-      )
-    }
-  }
-}
-
-fn smallest_state_for_symbol(
-  slots: dict.Dict(Int, List(FseEncSlot)),
-  symbol: Int,
-) -> Result(Int, Nil) {
-  case dict.get(slots, symbol) {
-    Error(_) -> Error(Nil)
-    Ok([]) -> Error(Nil)
-    Ok(list) -> Ok(smallest_state_idx_loop(list, fse_weight_table_size))
-  }
 }
 
 fn smallest_state_idx_loop(list: List(FseEncSlot), best: Int) -> Int {
@@ -1057,29 +907,19 @@ fn encode_fse_weight_bitstream(
   state_table: dict.Dict(Int, fse.StateEntry),
 ) -> BitArray {
   let n = list.length(weights)
-  let slots = build_fse_enc_slots(state_table)
+  let slots = build_enc_slots(state_table, fse_weight_table_size)
   let weights_dict = list_to_indexed_dict(weights, 0, dict.new())
   // The decoder reaches exhaustion with `use_a` toggled (N-2) times,
   // so for N even `active = state_a` (emits w[N-2]) and `partner =
   // state_b` (emits w[N-1]); for N odd the roles flip.
   let #(target_a_sym, target_b_sym) = case int.bitwise_and(n, 1) {
-    0 -> #(
-      dict_index_or_zero(weights_dict, n - 2),
-      dict_index_or_zero(weights_dict, n - 1),
-    )
-    _ -> #(
-      dict_index_or_zero(weights_dict, n - 1),
-      dict_index_or_zero(weights_dict, n - 2),
-    )
+    0 -> #(count_of(weights_dict, n - 2), count_of(weights_dict, n - 1))
+    _ -> #(count_of(weights_dict, n - 1), count_of(weights_dict, n - 2))
   }
-  let state_a_init = case smallest_state_for_symbol(slots, target_a_sym) {
-    Ok(s) -> s
-    Error(_) -> 0
-  }
-  let state_b_init = case smallest_state_for_symbol(slots, target_b_sym) {
-    Ok(s) -> s
-    Error(_) -> 0
-  }
+  let state_a_init =
+    smallest_state_in(slots, target_a_sym, fse_weight_table_size)
+  let state_b_init =
+    smallest_state_in(slots, target_b_sym, fse_weight_table_size)
   // Walk symbols from N-3 down to 0, pushing the bits the FORWARD
   // decoder would have read to reach the current state after each
   // emission.  Even indices come from state_a, odd from state_b.
@@ -1106,7 +946,7 @@ fn encode_fse_weight_bitstream(
   flush_final_bits(buf2, bits2, out)
 }
 
-fn dict_index_or_zero(d: dict.Dict(Int, Int), idx: Int) -> Int {
+fn count_of(d: dict.Dict(Int, Int), idx: Int) -> Int {
   case dict.get(d, idx) {
     Ok(v) -> v
     Error(_) -> 0
@@ -1126,7 +966,7 @@ fn fse_encode_transitions(
   case i < 0 {
     True -> #(buf, bits, state_a, state_b, out)
     False -> {
-      let w = dict_index_or_zero(weights, i)
+      let w = count_of(weights, i)
       let use_state_a = int.bitwise_and(i, 1) == 0
       let curr_state = case use_state_a {
         True -> state_a
@@ -1566,14 +1406,14 @@ fn rep_aware_raw_offset(
 
 // --- predefined-mode FSE sequence encoder -----------------------------
 
-fn build_seq_enc_slots(
+fn build_enc_slots(
   table: dict.Dict(Int, fse.StateEntry),
   table_size: Int,
 ) -> dict.Dict(Int, List(FseEncSlot)) {
-  build_seq_enc_slots_loop(table, 0, table_size, dict.new())
+  build_enc_slots_loop(table, 0, table_size, dict.new())
 }
 
-fn build_seq_enc_slots_loop(
+fn build_enc_slots_loop(
   table: dict.Dict(Int, fse.StateEntry),
   s_idx: Int,
   table_size: Int,
@@ -1598,7 +1438,7 @@ fn build_seq_enc_slots_loop(
         Ok(l) -> l
         Error(_) -> []
       }
-      build_seq_enc_slots_loop(
+      build_enc_slots_loop(
         table,
         s_idx + 1,
         table_size,
@@ -1702,12 +1542,9 @@ fn build_seq_section_predefined(
   let ll_log = fse.predefined_literal_length_log()
   let of_log = fse.predefined_offset_log()
   let ml_log = fse.predefined_match_length_log()
-  let ll_slots =
-    build_seq_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
-  let of_slots =
-    build_seq_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
-  let ml_slots =
-    build_seq_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
+  let ll_slots = build_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
+  let of_slots = build_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
+  let ml_slots = build_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
   let seq_bitstream =
     encode_seq_fse_with_tables(
       seq_codes,
@@ -1723,18 +1560,6 @@ fn build_seq_section_predefined(
 
 // --- FSE_Compressed_Mode for all three sequence alphabets -----------
 
-const seq_alphabet_ll_max_symbol: Int = 35
-
-const seq_alphabet_of_max_symbol: Int = 31
-
-const seq_alphabet_ml_max_symbol: Int = 52
-
-const seq_alphabet_ll_max_log: Int = 9
-
-const seq_alphabet_of_max_log: Int = 8
-
-const seq_alphabet_ml_max_log: Int = 9
-
 /// Try to encode the sequence section using FSE_Compressed_Mode for
 /// LL/OF/ML.  Returns `None` when normalisation fails for any of the
 /// three alphabets — the caller falls back to Predefined_Mode.
@@ -1746,24 +1571,9 @@ fn build_seq_section_fse_compressed(
     tally_seq_alphabets(seq_codes, dict.new(), dict.new(), dict.new())
   let total = list.length(seq_codes)
   case
-    prep_alphabet(
-      ll_counts,
-      total,
-      seq_alphabet_ll_max_symbol,
-      seq_alphabet_ll_max_log,
-    ),
-    prep_alphabet(
-      of_counts,
-      total,
-      seq_alphabet_of_max_symbol,
-      seq_alphabet_of_max_log,
-    ),
-    prep_alphabet(
-      ml_counts,
-      total,
-      seq_alphabet_ml_max_symbol,
-      seq_alphabet_ml_max_log,
-    )
+    prep_alphabet(ll_counts, total, alphabet_max_log(SeqAlphabetLl)),
+    prep_alphabet(of_counts, total, alphabet_max_log(SeqAlphabetOf)),
+    prep_alphabet(ml_counts, total, alphabet_max_log(SeqAlphabetMl))
   {
     Ok(#(ll_norm, ll_log, ll_desc)),
       Ok(#(of_norm, of_log, of_desc)),
@@ -1773,11 +1583,11 @@ fn build_seq_section_fse_compressed(
       let of_table = fse.build_state_table(of_norm, of_log)
       let ml_table = fse.build_state_table(ml_norm, ml_log)
       let ll_slots =
-        build_seq_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
+        build_enc_slots(ll_table, int.bitwise_shift_left(1, ll_log))
       let of_slots =
-        build_seq_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
+        build_enc_slots(of_table, int.bitwise_shift_left(1, of_log))
       let ml_slots =
-        build_seq_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
+        build_enc_slots(ml_table, int.bitwise_shift_left(1, ml_log))
       let bitstream =
         encode_seq_fse_with_tables(
           seq_codes,
@@ -1840,10 +1650,9 @@ fn bump_count(d: dict.Dict(Int, Int), key: Int) -> Int {
 fn prep_alphabet(
   counts: dict.Dict(Int, Int),
   total: Int,
-  max_symbol: Int,
   max_log: Int,
 ) -> Result(#(List(Int), Int, BitArray), Nil) {
-  let max_used = highest_used_seq_code(counts, max_symbol)
+  let max_used = highest_used_symbol(counts)
   case max_used < 0 {
     True -> Error(Nil)
     False -> {
@@ -1852,10 +1661,10 @@ fn prep_alphabet(
       // than the RFC cap.
       let log = pick_accuracy_log(max_used + 1, max_log)
       let table_size = int.bitwise_shift_left(1, log)
-      case normalize_seq_counts(counts, total, max_used, table_size) {
+      case normalize_counts(counts, total, max_used, table_size) {
         Error(_) -> Error(Nil)
         Ok(norm) -> {
-          let desc = encode_fse_dist_header_with_log(norm, max_used, log)
+          let desc = encode_fse_dist_header(norm, max_used, log)
           // Reject pathological single-state distributions where
           // every symbol collapsed onto one position — accuracy_log
           // must be >= 5 to satisfy the 4-bit `accuracy_log - 5`
@@ -1865,15 +1674,6 @@ fn prep_alphabet(
       }
     }
   }
-}
-
-fn highest_used_seq_code(counts: dict.Dict(Int, Int), max_symbol: Int) -> Int {
-  dict.fold(counts, -1, fn(acc, sym, count) {
-    case count > 0 && sym > acc && sym <= max_symbol {
-      True -> sym
-      False -> acc
-    }
-  })
 }
 
 fn pick_accuracy_log(num_used_symbols: Int, cap: Int) -> Int {
@@ -1891,7 +1691,14 @@ fn pick_accuracy_log_loop(log: Int, target: Int, cap: Int) -> Int {
   }
 }
 
-fn normalize_seq_counts(
+fn highest_used_symbol(counts: dict.Dict(Int, Int)) -> Int {
+  dict.fold(counts, -1, fn(acc, symbol, _count) { int.max(acc, symbol) })
+}
+
+// Floor-and-give-rest-to-largest normalization.  Every used symbol ends
+// up with at least one state slot so the resulting state table can encode
+// any input symbol.
+fn normalize_counts(
   counts: dict.Dict(Int, Int),
   total: Int,
   max_used: Int,
@@ -1901,7 +1708,7 @@ fn normalize_seq_counts(
     0 -> Error(Nil)
     _ -> {
       let raw =
-        build_floor_normalized_seq(counts, total, table_size, 0, max_used, [])
+        build_floor_normalized(counts, total, table_size, 0, max_used, [])
       let sum = int.sum(raw)
       let diff = table_size - sum
       case diff {
@@ -1918,7 +1725,7 @@ fn normalize_seq_counts(
   }
 }
 
-fn build_floor_normalized_seq(
+fn build_floor_normalized(
   counts: dict.Dict(Int, Int),
   total: Int,
   table_size: Int,
@@ -1929,10 +1736,7 @@ fn build_floor_normalized_seq(
   case sym > max_used {
     True -> list.reverse(acc)
     False -> {
-      let count = case dict.get(counts, sym) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
+      let count = count_of(counts, sym)
       let normalized = case count {
         0 -> 0
         _ -> {
@@ -1943,7 +1747,7 @@ fn build_floor_normalized_seq(
           }
         }
       }
-      build_floor_normalized_seq(counts, total, table_size, sym + 1, max_used, [
+      build_floor_normalized(counts, total, table_size, sym + 1, max_used, [
         normalized,
         ..acc
       ])
@@ -2509,7 +2313,7 @@ fn decode_compressed_block(
   block_size: Int,
   state: BlockState,
 ) -> Result(#(BitArray, BitArray, BlockState), codec.CodecError) {
-  use #(payload, rest) <- result.try(split_or_error(
+  use #(payload, rest) <- result.try(bytes.require_split(
     bytes,
     block_size,
     "zstd compressed block payload",
@@ -2621,12 +2425,12 @@ fn decode_huffman_literals_block(
   // Slice the literals section payload out of the surrounding block
   // so the Huffman tree parser stops at the right boundary.
   let section_total = header.header_bytes + header.compressed_size
-  use #(section, after_section) <- result.try(split_or_error(
+  use #(section, after_section) <- result.try(bytes.require_split(
     bytes,
     section_total,
     "zstd compressed literals section body",
   ))
-  use tree_bytes <- result.try(slice_after(
+  use tree_bytes <- result.try(drop_bytes(
     section,
     header.header_bytes,
     "zstd compressed literals section body",
@@ -2635,7 +2439,7 @@ fn decode_huffman_literals_block(
     Error(reason) -> Error(huf_error_to_codec(reason))
     Ok(#(tree, tree_consumed)) -> {
       let bitstream_size = header.compressed_size - tree_consumed
-      use bitstream_bytes <- result.try(slice_or_error(
+      use bitstream_bytes <- result.try(bytes.require_slice(
         section,
         header.header_bytes + tree_consumed,
         bitstream_size,
@@ -2663,14 +2467,14 @@ fn decode_treeless_literals_block(
       ))
     Some(tree) -> {
       let section_total = header.header_bytes + header.compressed_size
-      use #(section, after_section) <- result.try(split_or_error(
+      use #(section, after_section) <- result.try(bytes.require_split(
         bytes,
         section_total,
         "zstd treeless literals section body",
       ))
       // Treeless literals omit the Huffman_Tree_Description so the
       // whole compressed_size is the bitstream payload.
-      use bitstream_bytes <- result.try(slice_or_error(
+      use bitstream_bytes <- result.try(bytes.require_slice(
         section,
         header.header_bytes,
         header.compressed_size,
@@ -2847,7 +2651,7 @@ fn parse_raw_or_rle_literals(
     0 | 2 -> {
       // 1-byte header — size is bits 3..7 of the header byte (5 bits).
       let regenerated_size = int.bitwise_shift_right(header_byte, 3)
-      use after_header <- result.try(slice_after(
+      use after_header <- result.try(drop_bytes(
         bytes,
         1,
         "zstd literals header",
@@ -2907,7 +2711,7 @@ fn finalize_literals(
         _ -> Error(codec.InvalidData(message: "truncated zstd RLE literals"))
       }
     False -> {
-      split_or_error(bytes, size, "zstd raw literals body")
+      bytes.require_split(bytes, size, "zstd raw literals body")
     }
   }
 }
@@ -2971,7 +2775,7 @@ fn parse_sequences(
   previous_output_rev: List(Int),
   reps: #(Int, Int, Int),
 ) -> Result(#(BitArray, SeqTablesState, #(Int, Int, Int)), codec.CodecError) {
-  use after_count <- result.try(slice_after(
+  use after_count <- result.try(drop_bytes(
     bytes,
     count_size,
     "zstd sequences count",
@@ -2990,7 +2794,7 @@ fn parse_sequences(
           message: "zstd sequences mode byte has reserved bits set",
         )),
       )
-      use after_modes <- result.try(slice_after(
+      use after_modes <- result.try(drop_bytes(
         after_count,
         1,
         "zstd sequences mode byte",
@@ -3364,7 +3168,7 @@ fn read_fse_distribution(
   let total = bit_array.byte_size(bytes)
   case bit_array.slice(bytes, bytes_consumed, total - bytes_consumed) {
     Ok(rest) ->
-      Ok(#(pad_distribution(counts, max_symbol + 1), accuracy_log, rest))
+      Ok(#(fse.pad_distribution(counts, max_symbol + 1), accuracy_log, rest))
     Error(_) ->
       Error(codec.InvalidData(
         message: "truncated zstd " <> label <> " FSE distribution tail",
@@ -3388,8 +3192,8 @@ fn decode_fse_distribution(
     True ->
       case previous_is_zero {
         True -> {
-          use #(extra, reader) <- result.try(read_zero_rle(reader, label))
-          let acc = prepend_zeros(extra, acc)
+          use #(extra, reader) <- result.try(read_zero_rle(reader, 0, label))
+          let acc = fse.prepend_zeros(extra, acc)
           decode_fse_distribution(
             reader,
             remaining,
@@ -3405,17 +3209,14 @@ fn decode_fse_distribution(
         False -> {
           let #(value, reader) = fwd_peek(reader, bit_count)
           let #(count, bits_consumed) =
-            decode_count_bits(value, threshold, remaining, bit_count)
+            fse.split_distribution_count(value, threshold, remaining, bit_count)
           let reader = fwd_drop(reader, bits_consumed)
           let probability = count - 1
-          let abs_prob = case probability < 0 {
-            True -> -probability
-            False -> probability
-          }
+          let abs_prob = int.absolute_value(probability)
           let remaining = remaining - abs_prob
           let previous_is_zero = probability == 0
           let #(threshold, bit_count) =
-            shrink_threshold(threshold, bit_count, remaining)
+            fse.shrink_threshold(threshold, bit_count, remaining)
           decode_fse_distribution(
             reader,
             remaining,
@@ -3432,36 +3233,7 @@ fn decode_fse_distribution(
   }
 }
 
-/// Split out of `decode_fse_distribution` so the dominant case (short
-/// form) doesn't dominate the inner block's indentation budget.
-fn decode_count_bits(
-  value: Int,
-  threshold: Int,
-  remaining: Int,
-  bit_count: Int,
-) -> #(Int, Int) {
-  let max_val = 2 * threshold - 1 - remaining
-  case int.bitwise_and(value, threshold - 1) < max_val {
-    True -> #(int.bitwise_and(value, threshold - 1), bit_count - 1)
-    False -> {
-      let raw = int.bitwise_and(value, 2 * threshold - 1)
-      let adjusted = case raw >= threshold {
-        True -> raw - max_val
-        False -> raw
-      }
-      #(adjusted, bit_count)
-    }
-  }
-}
-
 fn read_zero_rle(
-  reader: FwdBitReader,
-  label: String,
-) -> Result(#(Int, FwdBitReader), codec.CodecError) {
-  read_zero_rle_loop(reader, 0, label)
-}
-
-fn read_zero_rle_loop(
   reader: FwdBitReader,
   acc: Int,
   label: String,
@@ -3472,34 +3244,8 @@ fn read_zero_rle_loop(
     label <> " FSE distribution zero-RLE flag",
   ))
   case value {
-    3 -> read_zero_rle_loop(reader, acc + 3, label)
+    3 -> read_zero_rle(reader, acc + 3, label)
     n -> Ok(#(acc + n, reader))
-  }
-}
-
-fn shrink_threshold(
-  threshold: Int,
-  bit_count: Int,
-  remaining: Int,
-) -> #(Int, Int) {
-  case remaining < threshold {
-    True -> shrink_threshold(threshold / 2, bit_count - 1, remaining)
-    False -> #(threshold, bit_count)
-  }
-}
-
-fn prepend_zeros(count: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    n if n <= 0 -> acc
-    _ -> prepend_zeros(count - 1, [0, ..acc])
-  }
-}
-
-fn pad_distribution(counts: List(Int), target: Int) -> List(Int) {
-  let current = list.length(counts)
-  case current >= target {
-    True -> counts
-    False -> list.append(counts, list.repeat(0, target - current))
   }
 }
 
@@ -3802,34 +3548,6 @@ fn list_drop_tail(items: List(Int), n: Int) -> List(Int) {
   }
 }
 
-fn slice_or_error(
-  source: BitArray,
-  offset: Int,
-  length: Int,
-  label: String,
-) -> Result(BitArray, codec.CodecError) {
-  bytes.slice(source, offset, length)
-  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
-}
-
-fn slice_after(
-  bytes: BitArray,
-  offset: Int,
-  label: String,
-) -> Result(BitArray, codec.CodecError) {
-  use #(_, rest) <- result.try(split_or_error(bytes, offset, label))
-  Ok(rest)
-}
-
-fn split_or_error(
-  source: BitArray,
-  count: Int,
-  label: String,
-) -> Result(#(BitArray, BitArray), codec.CodecError) {
-  bytes.split(source, count)
-  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
-}
-
 fn decode_raw_block(
   bytes: BitArray,
   block_size: Int,
@@ -3868,12 +3586,6 @@ fn drop_bytes(
   count: Int,
   label: String,
 ) -> Result(BitArray, codec.CodecError) {
-  case count {
-    0 -> Ok(bytes)
-    _ ->
-      case bit_array.slice(bytes, count, bit_array.byte_size(bytes) - count) {
-        Ok(rest) -> Ok(rest)
-        Error(_) -> Error(codec.InvalidData(message: "truncated " <> label))
-      }
-  }
+  use #(_, rest) <- result.try(bytes.require_split(bytes, count, label))
+  Ok(rest)
 }

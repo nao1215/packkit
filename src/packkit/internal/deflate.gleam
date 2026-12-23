@@ -90,19 +90,8 @@ fn recover_remaining_bytes(reader: Reader) -> BitArray {
   // right boundary.
   let partial = reader.bits - whole_bytes * 8
   let buffer_after_partial = int.bitwise_shift_right(reader.buffer, partial)
-  let prefix = bytes_from_low_int(buffer_after_partial, whole_bytes, <<>>)
+  let prefix = bytes.append_low(<<>>, buffer_after_partial, whole_bytes)
   bit_array.concat([prefix, reader.source])
-}
-
-fn bytes_from_low_int(value: Int, count: Int, acc: BitArray) -> BitArray {
-  case count {
-    0 -> acc
-    _ ->
-      bytes_from_low_int(int.bitwise_shift_right(value, 8), count - 1, <<
-        acc:bits,
-        int.bitwise_and(value, 0xFF),
-      >>)
-  }
 }
 
 /// Encode a byte stream as a fixed-Huffman DEFLATE block.
@@ -976,7 +965,13 @@ fn emit_lz77(
                 }
                 False -> {
                   let match =
-                    match_length(table, prev, pos, size, max_match_length, 0)
+                    lz77.table_match_length(
+                      table,
+                      prev,
+                      pos,
+                      int.min(size, pos + max_match_length),
+                      0,
+                    )
                   case match >= min_match_length {
                     True -> {
                       let writer = write_match(writer, match, distance)
@@ -1006,26 +1001,6 @@ fn emit_lz77(
             }
           }
         }
-      }
-  }
-}
-
-fn match_length(
-  table: dict.Dict(Int, Int),
-  base: Int,
-  cursor: Int,
-  size: Int,
-  max: Int,
-  acc: Int,
-) -> Int {
-  case acc >= max || cursor + acc >= size {
-    True -> acc
-    False ->
-      case
-        lz77.table_at(table, base + acc) == lz77.table_at(table, cursor + acc)
-      {
-        True -> match_length(table, base, cursor, size, max, acc + 1)
-        False -> acc
       }
   }
 }
@@ -1341,7 +1316,13 @@ fn collect_lz77_tokens(
                   )
                 False -> {
                   let m =
-                    match_length(table, prev, pos, size, max_match_length, 0)
+                    lz77.table_match_length(
+                      table,
+                      prev,
+                      pos,
+                      int.min(size, pos + max_match_length),
+                      0,
+                    )
                   case m >= min_match_length {
                     True -> {
                       let next_hashes =

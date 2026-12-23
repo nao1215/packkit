@@ -9,6 +9,7 @@ import gleam/bool
 import gleam/int
 import gleam/list
 import gleam/result
+import packkit/internal/bytes
 
 const adler32_base: Int = 65_521
 
@@ -34,8 +35,8 @@ fn adler32_loop(data: BitArray, remaining: Int, s1: Int, s2: Int) -> Int {
         False -> adler32_nmax
       }
       let #(rest, new_s1, new_s2) = adler32_chunk(data, k, s1, s2)
-      let new_s1 = mod(new_s1, adler32_base)
-      let new_s2 = mod(new_s2, adler32_base)
+      let new_s1 = new_s1 % adler32_base
+      let new_s2 = new_s2 % adler32_base
       adler32_loop(rest, remaining - k, new_s1, new_s2)
     }
   }
@@ -294,10 +295,6 @@ fn crc32c_nibble(index: Int) -> Int {
     14 -> 0xE330A81A
     _ -> 0xF36E6F75
   }
-}
-
-fn mod(value: Int, divisor: Int) -> Int {
-  value - { value / divisor } * divisor
 }
 
 // -- XXH64 --------------------------------------------------------------
@@ -601,19 +598,9 @@ pub fn sha256_update(state: Sha256State, data data: BitArray) -> Sha256State {
 /// in `state`, process the final block(s), and return the 32-byte
 /// digest.
 pub fn sha256_finalize(state state: Sha256State) -> BitArray {
-  let bit_len = state.total_len * 8
-  let buf_len = bit_array.byte_size(state.buffer)
-  let mod_len = mod(buf_len + 9, 64)
-  let zeros = case mod_len {
-    0 -> 0
-    n -> 64 - n
-  }
-  let padding = pad_zeros(zeros, <<>>)
-  let final_block =
-    bit_array.concat([state.buffer, <<0x80>>, padding, <<bit_len:size(64)-big>>])
   let #(h0, h1, h2, h3, h4, h5, h6, h7) =
     sha256_process_blocks(
-      final_block,
+      pad_message(state.buffer, state.total_len),
       state.h0,
       state.h1,
       state.h2,
@@ -660,52 +647,22 @@ fn sha256_consume_blocks(
 /// as a `BitArray`.  Used by the xz block-check field (`check_type =
 /// 10`).
 pub fn sha256(data data: BitArray) -> BitArray {
-  let padded = sha256_pad(data)
-  let #(h0, h1, h2, h3, h4, h5, h6, h7) =
-    sha256_process_blocks(
-      padded,
-      0x6A09E667,
-      0xBB67AE85,
-      0x3C6EF372,
-      0xA54FF53A,
-      0x510E527F,
-      0x9B05688C,
-      0x1F83D9AB,
-      0x5BE0CD19,
-    )
+  sha256_init()
+  |> sha256_update(data:)
+  |> sha256_finalize
+}
+
+/// Pad `tail`, the last bytes of a message of `total_len` bytes, to a
+/// multiple of 64 bytes following FIPS 180-4 §5.1.1: append `0x80`, then
+/// enough `0x00` to leave 8 bytes for the 64-bit big-endian bit-length.
+fn pad_message(tail: BitArray, total_len: Int) -> BitArray {
+  let zeros = 63 - { bit_array.byte_size(tail) + 8 } % 64
   <<
-    h0:size(32),
-    h1:size(32),
-    h2:size(32),
-    h3:size(32),
-    h4:size(32),
-    h5:size(32),
-    h6:size(32),
-    h7:size(32),
+    tail:bits,
+    0x80,
+    bytes.repeat(0, zeros):bits,
+    { total_len * 8 }:size(64)-big,
   >>
-}
-
-/// Pad `data` to a multiple of 64 bytes following FIPS 180-4 §5.1.1:
-/// append `0x80`, then enough `0x00` to leave 8 bytes for the
-/// 64-bit big-endian bit-length.
-fn sha256_pad(data: BitArray) -> BitArray {
-  let len = bit_array.byte_size(data)
-  let bit_len = len * 8
-  // After appending 0x80, we need (len + 1 + zeros + 8) ≡ 0 (mod 64).
-  let mod_len = mod(len + 9, 64)
-  let zeros = case mod_len {
-    0 -> 0
-    n -> 64 - n
-  }
-  let padding = pad_zeros(zeros, <<>>)
-  bit_array.concat([data, <<0x80>>, padding, <<bit_len:size(64)-big>>])
-}
-
-fn pad_zeros(count: Int, acc: BitArray) -> BitArray {
-  case count {
-    0 -> acc
-    _ -> pad_zeros(count - 1, bit_array.concat([acc, <<0>>]))
-  }
 }
 
 fn sha256_process_blocks(
@@ -980,7 +937,7 @@ fn sha256_k(round: Int) -> Int {
 /// 20-byte `BitArray`.  Used by `hmac_sha1` for ZIP AE-x, and public so
 /// the tests can check it against the FIPS 180-4 vectors.
 pub fn sha1(data data: BitArray) -> BitArray {
-  let padded = sha256_pad(data)
+  let padded = pad_message(data, bit_array.byte_size(data))
   let #(h0, h1, h2, h3, h4) =
     sha1_process_blocks(
       padded,
@@ -1126,38 +1083,18 @@ const hmac_sha1_block_size: Int = 64
 /// Returns the 20-byte tag as a `BitArray`.
 pub fn hmac_sha1(key key: BitArray, data data: BitArray) -> BitArray {
   let key_block = hmac_sha1_prepare_key(key)
-  let outer_pad = xor_with_byte(key_block, 0x5C)
-  let inner_pad = xor_with_byte(key_block, 0x36)
+  let outer_pad = bytes.xor(key_block, bytes.repeat(0x5C, hmac_sha1_block_size))
+  let inner_pad = bytes.xor(key_block, bytes.repeat(0x36, hmac_sha1_block_size))
   let inner = sha1(data: bit_array.concat([inner_pad, data]))
   sha1(data: bit_array.concat([outer_pad, inner]))
 }
 
 fn hmac_sha1_prepare_key(key: BitArray) -> BitArray {
-  let key_size = bit_array.byte_size(key)
-  let normalised = case key_size > hmac_sha1_block_size {
+  let normalised = case bit_array.byte_size(key) > hmac_sha1_block_size {
     True -> sha1(data: key)
     False -> key
   }
-  let normalised_size = bit_array.byte_size(normalised)
-  let padding_len = hmac_sha1_block_size - normalised_size
-  case padding_len {
-    0 -> normalised
-    _ -> bit_array.concat([normalised, pad_zeros(padding_len, <<>>)])
-  }
-}
-
-fn xor_with_byte(key_block: BitArray, mask: Int) -> BitArray {
-  xor_with_byte_loop(key_block, mask, <<>>)
-}
-
-fn xor_with_byte_loop(data: BitArray, mask: Int, acc: BitArray) -> BitArray {
-  case data {
-    <<b, rest:bytes>> -> {
-      let mixed = int.bitwise_exclusive_or(b, mask)
-      xor_with_byte_loop(rest, mask, bit_array.concat([acc, <<mixed>>]))
-    }
-    _ -> acc
-  }
+  bytes.pad_end(normalised, hmac_sha1_block_size, 0)
 }
 
 // -- PBKDF2-HMAC-SHA1 ------------------------------------------------
@@ -1233,27 +1170,9 @@ fn pbkdf2_iterate(
       pbkdf2_iterate(
         password,
         next,
-        xor_bit_arrays(accumulator, next),
+        bytes.xor(accumulator, next),
         remaining - 1,
       )
     }
-  }
-}
-
-fn xor_bit_arrays(left: BitArray, right: BitArray) -> BitArray {
-  xor_bit_arrays_loop(left, right, <<>>)
-}
-
-fn xor_bit_arrays_loop(
-  left: BitArray,
-  right: BitArray,
-  acc: BitArray,
-) -> BitArray {
-  case left, right {
-    <<l, l_rest:bytes>>, <<r, r_rest:bytes>> -> {
-      let mixed = int.bitwise_exclusive_or(l, r)
-      xor_bit_arrays_loop(l_rest, r_rest, bit_array.concat([acc, <<mixed>>]))
-    }
-    _, _ -> acc
   }
 }

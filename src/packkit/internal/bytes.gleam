@@ -2,6 +2,7 @@
 
 import gleam/bit_array
 import gleam/bool
+import gleam/int
 import gleam/list
 import gleam/result
 import packkit/codec
@@ -187,5 +188,54 @@ pub fn check_input(
   case size > limits.max_input_bytes {
     True -> Error(codec.LimitExceeded(limit: "max_input_bytes", actual: size))
     False -> Ok(Nil)
+  }
+}
+
+/// Splits `source` after `count` bytes like `split`, with an `InvalidData`
+/// that says `label` is truncated when it is shorter.
+pub fn require_split(
+  source: BitArray,
+  count: Int,
+  label: String,
+) -> Result(#(BitArray, BitArray), codec.CodecError) {
+  split(source, count)
+  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
+}
+
+/// Returns `length` bytes from `offset` like `slice`, with an `InvalidData`
+/// that says `label` is truncated when they are not all inside `source`.
+pub fn require_slice(
+  source: BitArray,
+  offset: Int,
+  length: Int,
+  label: String,
+) -> Result(BitArray, codec.CodecError) {
+  slice(source, offset, length)
+  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
+}
+
+/// XORs two bit arrays byte by byte, up to the end of the shorter one.
+pub fn xor(left: BitArray, right: BitArray) -> BitArray {
+  xor_loop(left, right, <<>>)
+}
+
+fn xor_loop(left: BitArray, right: BitArray, acc: BitArray) -> BitArray {
+  case left, right {
+    <<l, left:bytes>>, <<r, right:bytes>> ->
+      xor_loop(left, right, <<acc:bits, int.bitwise_exclusive_or(l, r)>>)
+    _, _ -> acc
+  }
+}
+
+/// Appends the low `count` bytes of `value` to `acc`, lowest first.
+pub fn append_low(acc: BitArray, value: Int, count: Int) -> BitArray {
+  case count {
+    0 -> acc
+    _ ->
+      append_low(
+        <<acc:bits, int.bitwise_and(value, 0xFF)>>,
+        int.bitwise_shift_right(value, 8),
+        count - 1,
+      )
   }
 }

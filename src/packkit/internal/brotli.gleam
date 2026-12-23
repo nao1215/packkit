@@ -97,36 +97,19 @@ pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
 //      ends as soon as the insert step reaches MLEN per RFC 7932
 //      §4 / our own `run_commands` decoder loop).
 fn pick_smaller_brotli_stream(bytes: BitArray, total: Int) -> BitArray {
-  let uncompressed = build_uncompressed_stream(bytes, total)
-  let literals_candidate = build_compressed_literals_stream(bytes, total)
-  let lz77_candidate = build_lz77_compressed_stream(bytes, total)
-  let candidates = [uncompressed, ..option_to_list(literals_candidate)]
-  let candidates = list.append(candidates, option_to_list(lz77_candidate))
-  pick_smallest_bit_array(candidates)
+  build_uncompressed_stream(bytes, total)
+  |> pick_smaller(build_compressed_literals_stream(bytes, total))
+  |> pick_smaller(build_lz77_compressed_stream(bytes, total))
 }
 
-fn option_to_list(value: Option(BitArray)) -> List(BitArray) {
-  case value {
-    Some(v) -> [v]
-    None -> []
-  }
-}
-
-fn pick_smallest_bit_array(candidates: List(BitArray)) -> BitArray {
-  case candidates {
-    [head, ..rest] -> pick_smallest_loop(rest, head)
-    [] -> <<>>
-  }
-}
-
-fn pick_smallest_loop(candidates: List(BitArray), best: BitArray) -> BitArray {
-  case candidates {
-    [] -> best
-    [head, ..rest] ->
-      case bit_array.byte_size(head) < bit_array.byte_size(best) {
-        True -> pick_smallest_loop(rest, head)
-        False -> pick_smallest_loop(rest, best)
+fn pick_smaller(best: BitArray, candidate: Option(BitArray)) -> BitArray {
+  case candidate {
+    Some(stream) ->
+      case bit_array.byte_size(stream) < bit_array.byte_size(best) {
+        True -> stream
+        False -> best
       }
+    None -> best
   }
 }
 
@@ -150,33 +133,15 @@ fn build_compressed_literals_stream(
   total: Int,
 ) -> Option(BitArray) {
   use <- bool.guard(when: total > 65_536 || total < 1, return: None)
-  case build_literal_huffman_lengths(bytes) {
-    Error(_) -> None
-    Ok(lengths) -> try_emit_compressed_literals(bytes, total, lengths)
-  }
-}
-
-fn try_emit_compressed_literals(
-  bytes: BitArray,
-  total: Int,
-  lengths: List(Int),
-) -> Option(BitArray) {
-  // The decoder accepts code lengths up to 15 bits and requires the
-  // Huffman space to be exhausted exactly (Kraft equality).  Bail to
-  // the uncompressed fallback if either invariant is violated.
-  let max_len_ok = list.fold(lengths, 0, int.max) <= 15
-  let kraft_ok = kraft_slot_total(lengths, 0) == 32_768
-  case max_len_ok && kraft_ok {
-    False -> None
-    True -> {
-      let codes = assign_brotli_canonical_codes(lengths)
-      let writer = new_bit_writer()
-      let writer = bw_write(writer, 0, 1)
-      let writer =
-        emit_compressed_literals_metablock(writer, bytes, total, lengths, codes)
-      Some(bw_flush(writer))
-    }
-  }
+  use lengths <- option.then(
+    build_literal_huffman_lengths(bytes) |> option.from_result,
+  )
+  use <- bool.guard(when: !alphabet_valid(lengths), return: None)
+  let codes = assign_brotli_canonical_codes(lengths)
+  let writer = bw_write(new_bit_writer(), 0, 1)
+  emit_compressed_literals_metablock(writer, bytes, total, lengths, codes)
+  |> bw_flush
+  |> Some
 }
 
 // Sum the Kraft slot contribution `2^(15 - len)` of every non-zero
@@ -191,13 +156,9 @@ fn kraft_slot_total(lengths: List(Int), acc: Int) -> Int {
   }
 }
 
-fn emit_compressed_literals_metablock(
-  writer: BitWriter,
-  bytes: BitArray,
-  mlen: Int,
-  literal_lengths: List(Int),
-  literal_codes: dict.Dict(Int, #(Int, Int)),
-) -> BitWriter {
+// Writes the header of a last, compressed metablock with one block type
+// and one tree per category, up to the Huffman descriptors.
+fn emit_metablock_header(writer: BitWriter, mlen: Int) -> BitWriter {
   // ISLAST=1, ISLASTEMPTY=0.
   let writer = bw_write(writer, 1, 1)
   let writer = bw_write(writer, 0, 1)
@@ -229,7 +190,17 @@ fn emit_compressed_literals_metablock(
   // NTREESL: prefix-coded; 0 = 1 tree (no context map).
   let writer = bw_write(writer, 0, 1)
   // NTREESD: same.
-  let writer = bw_write(writer, 0, 1)
+  bw_write(writer, 0, 1)
+}
+
+fn emit_compressed_literals_metablock(
+  writer: BitWriter,
+  bytes: BitArray,
+  mlen: Int,
+  literal_lengths: List(Int),
+  literal_codes: dict.Dict(Int, #(Int, Int)),
+) -> BitWriter {
+  let writer = emit_metablock_header(writer, mlen)
 
   // HTREEL: complex-form Huffman descriptor for the 256-symbol
   // literal alphabet.
@@ -238,8 +209,9 @@ fn emit_compressed_literals_metablock(
   // HTREEI: simple-form, 1 symbol from the 704-symbol IC alphabet.
   // We pick the symbol that encodes (insert_code, copy_code=0) for
   // the chosen insert_code.
-  let #(insert_code, ic_symbol) = pick_insert_code_and_symbol(mlen)
-  let writer = emit_simple_huffman_descriptor(writer, ic_symbol, 704)
+  let #(insert_code, extras_bits, extras_value) = lz77_pick_insert_code(mlen)
+  let writer =
+    emit_simple_huffman_descriptor(writer, ic_symbol_for(insert_code), 704)
 
   // HTREED: simple-form, 1 symbol from the distance alphabet.
   // alphabet size = 16 + NDIRECT + (48 << NPOSTFIX) = 16 + 0 + 48 = 64.
@@ -249,38 +221,11 @@ fn emit_compressed_literals_metablock(
   // Emit the single IC command symbol via the literal-only HTREEI
   // (which is a 1-symbol code, so 0 bits).  Then write the insert
   // extras.
-  let writer = bw_write(writer, 0, 0)
-  let extras_bits = insert_extra_bits_for(insert_code)
-  let extras_value = mlen - insert_base_offset(insert_code)
   let writer = bw_write(writer, extras_value, extras_bits)
 
   // Emit MLEN literal codes via the HTREEL.  Each literal byte is
   // encoded MSB-first per RFC 7932 §3.3.
-  emit_literals_via_huffman(writer, bytes, 0, mlen, literal_codes)
-}
-
-fn emit_literals_via_huffman(
-  writer: BitWriter,
-  bytes: BitArray,
-  pos: Int,
-  total: Int,
-  codes: dict.Dict(Int, #(Int, Int)),
-) -> BitWriter {
-  case pos >= total {
-    True -> writer
-    False -> {
-      let byte = case bit_array.slice(bytes, pos, 1) {
-        Ok(<<b>>) -> b
-        _ -> 0
-      }
-      let #(code, length) = case dict.get(codes, byte) {
-        Ok(v) -> v
-        Error(_) -> #(0, 0)
-      }
-      let writer = bw_write_code_msb_first(writer, code, length)
-      emit_literals_via_huffman(writer, bytes, pos + 1, total, codes)
-    }
-  }
+  emit_literal_run(writer, bytes, 0, mlen, literal_codes)
 }
 
 // Write `code` MSB-first using the LSB-first underlying bit writer.
@@ -332,12 +277,6 @@ fn reverse_bits_loop(value: Int, remaining: Int, acc: Int) -> Int {
 // cells 4 / 7 only for the larger insert_codes, where the suppressed
 // copy step keeps the distance Huffman code unread anyway.
 
-fn pick_insert_code_and_symbol(mlen: Int) -> #(Int, Int) {
-  let code = pick_insert_code_for_length(mlen)
-  let symbol = ic_symbol_for(code)
-  #(code, symbol)
-}
-
 fn pick_insert_code_for_length(mlen: Int) -> Int {
   case mlen {
     n if n <= 5 -> n
@@ -383,25 +322,6 @@ fn insert_base_offset(code: Int) -> Int {
     21 -> 2114
     22 -> 6210
     _ -> 22_594
-  }
-}
-
-fn insert_extra_bits_for(code: Int) -> Int {
-  case code {
-    n if n <= 5 -> 0
-    6 | 7 -> 1
-    8 | 9 -> 2
-    10 | 11 -> 3
-    12 | 13 -> 4
-    14 | 15 -> 5
-    16 -> 6
-    17 -> 7
-    18 -> 8
-    19 -> 9
-    20 -> 10
-    21 -> 12
-    22 -> 14
-    _ -> 24
   }
 }
 
@@ -485,12 +405,6 @@ fn emit_complex_huffman_descriptor(
   emit_rle_via_cl(writer, rle, cl_codes)
 }
 
-// CL code order used by RFC 7932 §3.5; matches the decoder's
-// `cl_code_order()`.
-fn cl_code_order_writer() -> List(Int) {
-  [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-}
-
 // Inverse of `cl_prefix_lookup`: given a code-length-code-length in
 // 0..5, returns `(bits_to_emit, value)` for `bw_write`.
 fn cl_clcl_emit(clcl_value: Int) -> #(Int, Int) {
@@ -549,7 +463,7 @@ fn pick_hskip(cl_lengths: dict.Dict(Int, Int)) -> Int {
   // HSKIP must be 0, 2, or 3.  Pick 3 when the first 3 codes in
   // `cl_code_order` are unused; otherwise 2 when the first 2 are
   // unused; otherwise 0.
-  let order = cl_code_order_writer()
+  let order = cl_code_order()
   case order {
     [a, b, c, ..] ->
       case all_zero_in(cl_lengths, [a, b, c]), all_zero_in(cl_lengths, [a, b]) {
@@ -785,21 +699,10 @@ fn limited_huffman_lengths(n: Int, max_len: Int) -> List(Int) {
   // zero (1/2 at level L = 1/4 + 1/4 at level L+1), so the result
   // always satisfies Kraft equality.
   let initial = int.bitwise_shift_left(1, max_len)
-  let counts = list_replicate(max_len + 1, 0)
+  let counts = list.repeat(0, max_len + 1)
   let counts = list_replace_at(counts, max_len, initial)
   let counts = collapse_to_n(counts, initial, n, max_len)
   expand_counts_to_lengths(counts, 0, [])
-}
-
-fn list_replicate(count: Int, value: Int) -> List(Int) {
-  list_replicate_loop(count, value, [])
-}
-
-fn list_replicate_loop(count: Int, value: Int, acc: List(Int)) -> List(Int) {
-  case count {
-    0 -> acc
-    _ -> list_replicate_loop(count - 1, value, [value, ..acc])
-  }
 }
 
 fn list_replace_at(lst: List(Int), idx: Int, value: Int) -> List(Int) {
@@ -839,28 +742,17 @@ fn collapse_to_n(
         True -> counts
         False -> {
           let counts =
-            list_replace_at(counts, depth, list_at_int(counts, depth) - 2)
+            list_replace_at(counts, depth, pick_int_by_index(counts, depth) - 2)
           let counts =
             list_replace_at(
               counts,
               depth - 1,
-              list_at_int(counts, depth - 1) + 1,
+              pick_int_by_index(counts, depth - 1) + 1,
             )
           collapse_to_n(counts, total_leaves - 1, target, max_len)
         }
       }
     }
-  }
-}
-
-fn list_at_int(lst: List(Int), idx: Int) -> Int {
-  case lst {
-    [] -> 0
-    [head, ..rest] ->
-      case idx {
-        0 -> head
-        _ -> list_at_int(rest, idx - 1)
-      }
   }
 }
 
@@ -894,16 +786,16 @@ fn expand_counts_to_lengths(
   case counts {
     [] -> list.reverse(acc)
     [head, ..rest] -> {
-      let acc = append_n(depth, head, acc)
+      let acc = prepend_copies(depth, head, acc)
       expand_counts_to_lengths(rest, depth + 1, acc)
     }
   }
 }
 
-fn append_n(value: Int, count: Int, acc: List(Int)) -> List(Int) {
+fn prepend_copies(value: Int, count: Int, acc: List(Int)) -> List(Int) {
   case count {
     0 -> acc
-    _ -> append_n(value, count - 1, [value, ..acc])
+    _ -> prepend_copies(value, count - 1, [value, ..acc])
   }
 }
 
@@ -933,31 +825,19 @@ fn emit_rle_via_cl(
     [] -> writer
     [atom, ..rest] -> {
       let writer = case atom {
-        RleLit(v) -> emit_cl_code(writer, codes, v)
+        RleLit(v) -> emit_huffman_symbol(writer, codes, v)
         RleRepPrev(extra) -> {
-          let writer = emit_cl_code(writer, codes, 16)
+          let writer = emit_huffman_symbol(writer, codes, 16)
           bw_write(writer, extra, 2)
         }
         RleRepZero(extra) -> {
-          let writer = emit_cl_code(writer, codes, 17)
+          let writer = emit_huffman_symbol(writer, codes, 17)
           bw_write(writer, extra, 3)
         }
       }
       emit_rle_via_cl(writer, rest, codes)
     }
   }
-}
-
-fn emit_cl_code(
-  writer: BitWriter,
-  codes: dict.Dict(Int, #(Int, Int)),
-  symbol: Int,
-) -> BitWriter {
-  let #(code, length) = case dict.get(codes, symbol) {
-    Ok(v) -> v
-    Error(_) -> #(0, 0)
-  }
-  bw_write_code_msb_first(writer, code, length)
 }
 
 // --- Literal Huffman code construction --------------------------------
@@ -1122,7 +1002,7 @@ fn build_alphabet_lengths(
     })
   let distinct = list.length(pairs)
   case distinct {
-    0 -> alphabet_lengths_for_single(alphabet_size, 0)
+    0 -> list.repeat(0, alphabet_size)
     1 -> {
       // Single symbol — alphabet must still carry a valid Huffman
       // code (the decoder accepts a 0-bit code via the simple-form
@@ -1138,51 +1018,13 @@ fn build_alphabet_lengths(
         0 -> 1
         _ -> 0
       }
-      let lengths = alphabet_lengths_for_single(alphabet_size, 0)
-      let lengths = replace_length(lengths, used, 1)
-      replace_length(lengths, partner, 1)
+      let lengths = list.repeat(0, alphabet_size)
+      let lengths = list_replace_at(lengths, used, 1)
+      list_replace_at(lengths, partner, 1)
     }
     _ -> {
       let sorted = list.sort(pairs, fn(a, b) { int.compare(a.0, b.0) })
       huf.length_list(huf.code_lengths(sorted), alphabet_size)
-    }
-  }
-}
-
-fn alphabet_lengths_for_single(alphabet_size: Int, value: Int) -> List(Int) {
-  alphabet_lengths_for_single_loop(alphabet_size, value, [])
-}
-
-fn alphabet_lengths_for_single_loop(
-  remaining: Int,
-  value: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case remaining {
-    0 -> acc
-    _ -> alphabet_lengths_for_single_loop(remaining - 1, value, [value, ..acc])
-  }
-}
-
-fn replace_length(lengths: List(Int), idx: Int, value: Int) -> List(Int) {
-  replace_length_loop(lengths, idx, value, 0, [])
-}
-
-fn replace_length_loop(
-  lengths: List(Int),
-  idx: Int,
-  value: Int,
-  cur: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case lengths {
-    [] -> list.reverse(acc)
-    [head, ..rest] -> {
-      let next = case cur == idx {
-        True -> value
-        False -> head
-      }
-      replace_length_loop(rest, idx, value, cur + 1, [next, ..acc])
     }
   }
 }
@@ -1347,14 +1189,14 @@ fn brotli_update_hashes(
 
 fn lz77_pick_insert_code(insert_len: Int) -> #(Int, Int, Int) {
   let code = pick_insert_code_for_length(insert_len)
-  let extras_bits = insert_extra_bits_for(code)
+  let extras_bits = insert_extra_bits(code)
   let extras_value = insert_len - insert_base_offset(code)
   #(code, extras_bits, extras_value)
 }
 
 fn lz77_pick_copy_code(copy_len: Int) -> #(Int, Int, Int) {
   let code = pick_copy_code_for_length(copy_len)
-  let extras_bits = copy_extra_bits_for(code)
+  let extras_bits = copy_extra_bits(code)
   let extras_value = copy_len - copy_base_offset(code)
   #(code, extras_bits, extras_value)
 }
@@ -1378,23 +1220,6 @@ fn pick_copy_code_for_length(copy_len: Int) -> Int {
     n if n <= 1093 -> 21
     n if n <= 2117 -> 22
     _ -> 23
-  }
-}
-
-fn copy_extra_bits_for(code: Int) -> Int {
-  case code {
-    n if n <= 7 -> 0
-    8 | 9 -> 1
-    10 | 11 -> 2
-    12 | 13 -> 3
-    14 | 15 -> 4
-    16 | 17 -> 5
-    18 -> 6
-    19 -> 7
-    20 -> 8
-    21 -> 9
-    22 -> 10
-    _ -> 24
   }
 }
 
@@ -1577,28 +1402,7 @@ fn emit_lz77_metablock_body(
   dist_lengths: List(Int),
   dist_codes: dict.Dict(Int, #(Int, Int)),
 ) -> BitWriter {
-  // ISLAST=1, ISLASTEMPTY=0.
-  let writer = bw_write(writer, 1, 1)
-  let writer = bw_write(writer, 0, 1)
-  // MNIBBLES = 4 → 00; MLEN-1 in 16 bits.
-  let writer = bw_write(writer, 0, 2)
-  let writer = bw_write(writer, mlen - 1, 16)
-
-  // NBLTYPES (L, I, D) = 1 each, encoded as a single 0 bit.
-  let writer = bw_write(writer, 0, 1)
-  let writer = bw_write(writer, 0, 1)
-  let writer = bw_write(writer, 0, 1)
-
-  // NPOSTFIX = 0, NDIRECT = 0.
-  let writer = bw_write(writer, 0, 2)
-  let writer = bw_write(writer, 0, 4)
-
-  // Context mode for the single literal block type: LSB6 = 0.
-  let writer = bw_write(writer, 0, 2)
-
-  // NTREESL = NTREESD = 1, encoded as a 0 bit each.
-  let writer = bw_write(writer, 0, 1)
-  let writer = bw_write(writer, 0, 1)
+  let writer = emit_metablock_header(writer, mlen)
 
   // Three complex-form Huffman descriptors.
   let writer = emit_complex_huffman_descriptor(writer, lit_lengths)
@@ -2643,7 +2447,7 @@ fn cmd_lut_entry(symbol: Int) -> CmdLut {
       int.bitwise_and(cell_pos, 0x18),
       int.bitwise_and(int.bitwise_shift_right(symbol, 3), 0x7),
     )
-  let copy_off = cumulative_copy_offset(copy_code)
+  let copy_off = copy_base_offset(copy_code)
   let dist_code = case cell_idx >= 2 {
     True -> -1
     False -> 0
@@ -2657,7 +2461,7 @@ fn cmd_lut_entry(symbol: Int) -> CmdLut {
     copy_extra_bits: copy_extra_bits(copy_code),
     distance_code: dist_code,
     context: context,
-    ins_offset: cumulative_insert_offset(insert_code),
+    ins_offset: insert_base_offset(insert_code),
     copy_offset: copy_off,
   )
 }
@@ -2711,32 +2515,6 @@ fn copy_extra_bits(code: Int) -> Int {
     21 -> 9
     22 -> 10
     _ -> 24
-  }
-}
-
-fn cumulative_insert_offset(target: Int) -> Int {
-  cumulative_offset_loop(0, 0, target, insert_extra_bits)
-}
-
-fn cumulative_copy_offset(target: Int) -> Int {
-  cumulative_offset_loop(2, 0, target, copy_extra_bits)
-}
-
-fn cumulative_offset_loop(
-  cur: Int,
-  idx: Int,
-  target: Int,
-  extra: fn(Int) -> Int,
-) -> Int {
-  case idx == target {
-    True -> cur
-    False ->
-      cumulative_offset_loop(
-        cur + int.bitwise_shift_left(1, extra(idx)),
-        idx + 1,
-        target,
-        extra,
-      )
   }
 }
 
@@ -2922,7 +2700,7 @@ fn decode_nontrivial_context_map(
     0 -> entries
     _ -> imtf(entries)
   }
-  Ok(#(bytes_from_int_list(entries), reader))
+  Ok(#(bytes.from_list(entries), reader))
 }
 
 fn decode_context_map_entries(
@@ -2969,7 +2747,7 @@ fn step_context_map_entry(
         code,
         rlemax,
         remaining - reps,
-        prepend_zeros(reps, acc),
+        prepend_copies(0, reps, acc),
       )
     }
   }
@@ -2980,17 +2758,6 @@ fn symbol_to_value(symbol: Int, rlemax: Int) -> Int {
     0 -> 0
     _ -> symbol - rlemax
   }
-}
-
-fn prepend_zeros(n: Int, acc: List(Int)) -> List(Int) {
-  case n {
-    0 -> acc
-    _ -> prepend_zeros(n - 1, [0, ..acc])
-  }
-}
-
-fn bytes_from_int_list(values: List(Int)) -> BitArray {
-  list.fold(values, <<>>, fn(acc, v) { <<acc:bits, v>> })
 }
 
 // -- Inverse Move-to-Front transform (RFC 7932 §7.3) -------------------
@@ -3017,18 +2784,10 @@ fn imtf_loop(
   case input {
     [] -> list.reverse(output)
     [idx, ..rest] -> {
-      let value = mtf_value_at(table, idx)
+      let value = pick_int_by_index(table, idx)
       let new_table = [value, ..list.filter(table, fn(v) { v != value })]
       imtf_loop(rest, new_table, [value, ..output])
     }
-  }
-}
-
-fn mtf_value_at(table: List(Int), idx: Int) -> Int {
-  case table, idx {
-    [head, ..], 0 -> head
-    [_, ..tail], _ -> mtf_value_at(tail, idx - 1)
-    [], _ -> 0
   }
 }
 
@@ -3172,19 +2931,9 @@ fn canonicalise_from_pairs(pairs: List(#(Int, Int))) -> PrefixCode {
     [#(sym, _)] ->
       PrefixCode(entries: [PrefixEntry(symbol: sym, length: 0, code: 0)])
     _ -> {
-      let by_sym =
-        list.sort(active, fn(a, b) {
-          let #(sa, _) = a
-          let #(sb, _) = b
-          int.compare(sa, sb)
-        })
-      let by_len =
-        list.sort(by_sym, fn(a, b) {
-          let #(_, la) = a
-          let #(_, lb) = b
-          int.compare(la, lb)
-        })
-      PrefixCode(entries: assign_canonical(by_len, 0, 0, []))
+      let #(symbols, lengths) =
+        list.sort(active, fn(a, b) { int.compare(a.0, b.0) }) |> list.unzip
+      canonicalise(symbols, lengths)
     }
   }
 }
@@ -3647,12 +3396,8 @@ fn decode_uncompressed_metablock(
 ) -> Result(#(BitArray, DistRing, Reader), codec.CodecError) {
   let reader = align_to_byte(reader)
   use #(chunk, reader) <- result.try(take_bytes(reader, mlen))
-  let projected = bit_array.byte_size(output) + bit_array.byte_size(chunk)
-  case projected > limits.max_output_bytes {
-    True ->
-      Error(codec.LimitExceeded(limit: "max_output_bytes", actual: projected))
-    False -> Ok(#(bit_array.concat([output, chunk]), ring, reader))
-  }
+  use output <- result.map(bytes.append_with_limit(output, chunk, limits))
+  #(output, ring, reader)
 }
 
 // -- WBITS prefix ------------------------------------------------------
@@ -3808,7 +3553,7 @@ fn take_bytes(
   let buffered_bytes = reader.bits / 8
   case count <= buffered_bytes {
     True -> {
-      let chunk = bits_to_bit_array(reader.buffer, count, <<>>)
+      let chunk = bytes.append_low(<<>>, reader.buffer, count)
       let remaining_bits = reader.bits - count * 8
       let mask = int.bitwise_shift_left(1, remaining_bits) - 1
       let new_buffer =
@@ -3824,7 +3569,7 @@ fn take_bytes(
       ))
     }
     False -> {
-      let buffer_chunk = bits_to_bit_array(reader.buffer, buffered_bytes, <<>>)
+      let buffer_chunk = bytes.append_low(<<>>, reader.buffer, buffered_bytes)
       let need = count - buffered_bytes
       case reader.source {
         <<source_chunk:bytes-size(need), new_source:bytes>> ->
@@ -3845,16 +3590,5 @@ fn consume_bytes(reader: Reader, count: Int) -> Reader {
   case take_bytes(reader, count) {
     Ok(#(_, r)) -> r
     Error(_) -> reader
-  }
-}
-
-fn bits_to_bit_array(buffer: Int, count: Int, acc: BitArray) -> BitArray {
-  case count {
-    0 -> acc
-    _ ->
-      bits_to_bit_array(int.bitwise_shift_right(buffer, 8), count - 1, <<
-        acc:bits,
-        int.bitwise_and(buffer, 0xFF),
-      >>)
   }
 }

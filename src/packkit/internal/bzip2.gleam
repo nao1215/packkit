@@ -656,8 +656,7 @@ fn decode_huffman_stream(
   {
     Error(err) -> Error(err)
     Ok(HuffmanStreamDone(final_out_rev, final_out_len, final_reader)) -> {
-      let l_string =
-        list_to_indexed_dict(list.reverse(final_out_rev), 0, dict.new())
+      let l_string = list_to_dict(list.reverse(final_out_rev), 0, dict.new())
       Ok(#(l_string, final_out_len, final_reader))
     }
     Ok(HuffmanStreamContinue(
@@ -859,18 +858,6 @@ fn mtf_pick_loop(
     [head, ..rest], 0 -> Ok(#(head, prefix, rest))
     [head, ..rest], _ -> mtf_pick_loop(rest, index - 1, [head, ..prefix])
     [], _ -> Error(Nil)
-  }
-}
-
-fn list_to_indexed_dict(
-  values: List(Int),
-  index: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case values {
-    [] -> acc
-    [head, ..rest] ->
-      list_to_indexed_dict(rest, index + 1, dict.insert(acc, index, head))
   }
 }
 

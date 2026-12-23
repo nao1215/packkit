@@ -10,6 +10,7 @@
 
 import gleam/dict
 import gleam/int
+import gleam/list
 import gleam/result
 
 /// Predefined Literals_Length distribution at accuracy_log 6.
@@ -309,6 +310,56 @@ pub fn predefined_match_length_table() -> dict.Dict(Int, StateEntry) {
 /// Convenience: build the predefined Offset state table.
 pub fn predefined_offset_table() -> dict.Dict(Int, StateEntry) {
   build_state_table(predefined_offset(), predefined_offset_log())
+}
+
+// -- distribution header helpers ----------------------------------------
+
+/// Splits the bits of one distribution count: values below the short-form
+/// limit take one bit less. Returns the count and the bits it used.
+pub fn split_distribution_count(
+  value: Int,
+  threshold: Int,
+  remaining: Int,
+  bit_count: Int,
+) -> #(Int, Int) {
+  let max_val = 2 * threshold - 1 - remaining
+  case int.bitwise_and(value, threshold - 1) < max_val {
+    True -> #(int.bitwise_and(value, threshold - 1), bit_count - 1)
+    False -> {
+      let raw = int.bitwise_and(value, 2 * threshold - 1)
+      let adjusted = case raw >= threshold {
+        True -> raw - max_val
+        False -> raw
+      }
+      #(adjusted, bit_count)
+    }
+  }
+}
+
+/// Halves `threshold` and takes a bit off `bit_count` until `threshold` is
+/// not above `remaining`.
+pub fn shrink_threshold(
+  threshold: Int,
+  bit_count: Int,
+  remaining: Int,
+) -> #(Int, Int) {
+  case remaining >= threshold || threshold <= 1 {
+    True -> #(threshold, bit_count)
+    False -> shrink_threshold(threshold / 2, bit_count - 1, remaining)
+  }
+}
+
+/// Prepends `count` zeros to `acc`.
+pub fn prepend_zeros(count: Int, acc: List(Int)) -> List(Int) {
+  case count {
+    0 -> acc
+    _ -> prepend_zeros(count - 1, [0, ..acc])
+  }
+}
+
+/// Pads `counts` with zeros at the end up to `target` counts.
+pub fn pad_distribution(counts: List(Int), target: Int) -> List(Int) {
+  list.append(counts, list.repeat(0, target - list.length(counts)))
 }
 
 // -- backward bit reader ------------------------------------------------
