@@ -1,5 +1,6 @@
 //// Huffman literal decoder for Zstandard's
-//// Compressed_Literals_Block (RFC 8478 §4.2.1).
+//// Compressed_Literals_Block (RFC 8478 §4.2.1), and the Huffman code
+//// construction the DEFLATE, bzip2, Brotli and Zstandard encoders share.
 ////
 //// Initial scope: direct-weight tree description
 //// (`header_byte >= 128`) and single-bitstream form.  Once this
@@ -703,5 +704,161 @@ fn repeat_zeros(n: Int, acc: List(Int)) -> List(Int) {
   case n {
     0 -> acc
     _ -> repeat_zeros(n - 1, [0, ..acc])
+  }
+}
+
+// -- code construction for the encoders --------------------------------
+
+/// Counts how often each byte occurs in `bytes`.
+pub fn count_bytes(bytes: BitArray) -> dict.Dict(Int, Int) {
+  count_bytes_loop(bytes, dict.new())
+}
+
+fn count_bytes_loop(
+  bytes: BitArray,
+  acc: dict.Dict(Int, Int),
+) -> dict.Dict(Int, Int) {
+  case bytes {
+    <<byte, rest:bytes>> -> {
+      let count = case dict.get(acc, byte) {
+        Ok(count) -> count
+        Error(Nil) -> 0
+      }
+      count_bytes_loop(rest, dict.insert(acc, byte, count + 1))
+    }
+    _ -> acc
+  }
+}
+
+/// Counts how often each symbol occurs in `symbols`.
+pub fn count_symbols(symbols: List(Int)) -> dict.Dict(Int, Int) {
+  count_symbols_loop(symbols, dict.new())
+}
+
+fn count_symbols_loop(
+  symbols: List(Int),
+  acc: dict.Dict(Int, Int),
+) -> dict.Dict(Int, Int) {
+  case symbols {
+    [] -> acc
+    [symbol, ..rest] -> {
+      let count = case dict.get(acc, symbol) {
+        Ok(count) -> count
+        Error(Nil) -> 0
+      }
+      count_symbols_loop(rest, dict.insert(acc, symbol, count + 1))
+    }
+  }
+}
+
+type Node {
+  Leaf(symbol: Int)
+  Branch(left: Node, right: Node)
+}
+
+/// Builds the Huffman code length of each symbol from `#(count, symbol)`
+/// pairs sorted by ascending count. The order of pairs with equal counts
+/// decides which of them gets the longer code. A lone symbol gets length 1.
+pub fn code_lengths(sorted: List(#(Int, Int))) -> dict.Dict(Int, Int) {
+  list.map(sorted, fn(pair) { #(pair.0, Leaf(pair.1)) })
+  |> merge_nodes
+  |> collect_code_lengths(0, dict.new())
+}
+
+fn merge_nodes(nodes: List(#(Int, Node))) -> Node {
+  case nodes {
+    [#(_, root)] -> root
+    [a, b, ..rest] ->
+      merge_nodes(insert_node(#(a.0 + b.0, Branch(a.1, b.1)), rest))
+    [] -> Leaf(0)
+  }
+}
+
+fn insert_node(
+  item: #(Int, Node),
+  nodes: List(#(Int, Node)),
+) -> List(#(Int, Node)) {
+  case nodes {
+    [] -> [item]
+    [head, ..rest] ->
+      case item.0 <= head.0 {
+        True -> [item, ..nodes]
+        False -> [head, ..insert_node(item, rest)]
+      }
+  }
+}
+
+fn collect_code_lengths(
+  node: Node,
+  depth: Int,
+  acc: dict.Dict(Int, Int),
+) -> dict.Dict(Int, Int) {
+  case node {
+    Leaf(symbol) -> dict.insert(acc, symbol, int.max(depth, 1))
+    Branch(left, right) -> {
+      let acc = collect_code_lengths(left, depth + 1, acc)
+      collect_code_lengths(right, depth + 1, acc)
+    }
+  }
+}
+
+/// Lists the code length of every symbol from 0 up to but not including
+/// `alphabet_size`, with 0 for the symbols `lengths` does not hold.
+pub fn length_list(
+  lengths: dict.Dict(Int, Int),
+  alphabet_size: Int,
+) -> List(Int) {
+  length_list_loop(lengths, alphabet_size - 1, [])
+}
+
+fn length_list_loop(
+  lengths: dict.Dict(Int, Int),
+  symbol: Int,
+  acc: List(Int),
+) -> List(Int) {
+  case symbol < 0 {
+    True -> acc
+    False -> {
+      let length = case dict.get(lengths, symbol) {
+        Ok(length) -> length
+        Error(Nil) -> 0
+      }
+      length_list_loop(lengths, symbol - 1, [length, ..acc])
+    }
+  }
+}
+
+/// Assigns the canonical code of each `#(symbol, length)` pair, shorter
+/// codes and lower symbols first, and returns `#(code, length)` by symbol.
+/// The lengths must be positive.
+pub fn canonical_codes(
+  lengths: List(#(Int, Int)),
+) -> dict.Dict(Int, #(Int, Int)) {
+  list.sort(lengths, fn(a, b) {
+    case int.compare(a.1, b.1) {
+      order.Eq -> int.compare(a.0, b.0)
+      other -> other
+    }
+  })
+  |> assign_codes(0, 0, dict.new())
+}
+
+fn assign_codes(
+  sorted: List(#(Int, Int)),
+  next_code: Int,
+  previous_length: Int,
+  acc: dict.Dict(Int, #(Int, Int)),
+) -> dict.Dict(Int, #(Int, Int)) {
+  case sorted {
+    [] -> acc
+    [#(symbol, length), ..rest] -> {
+      let code = int.bitwise_shift_left(next_code, length - previous_length)
+      assign_codes(
+        rest,
+        code + 1,
+        length,
+        dict.insert(acc, symbol, #(code, length)),
+      )
+    }
   }
 }

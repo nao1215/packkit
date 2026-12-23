@@ -18,6 +18,7 @@ import gleam/result
 import packkit/codec
 import packkit/internal/bytes
 import packkit/internal/checksum
+import packkit/internal/huf
 import packkit/limit
 
 const block_magic_high: Int = 0x314159
@@ -1169,7 +1170,7 @@ fn encode_block(writer: Writer, bytes: BitArray) -> Writer {
   let symbols = rle2_encode(mtf_indices, list.length(unique) + 1)
   let alphabet_size = list.length(unique) + 2
   let lengths = build_huffman_lengths(symbols, alphabet_size)
-  let codes = canonical_codes(lengths)
+  let codes = huf.canonical_codes(dict.to_list(lengths))
   let num_groups = case list.length(symbols) {
     0 -> 1
     sn -> { sn + group_size - 1 } / group_size
@@ -1186,7 +1187,7 @@ fn encode_block(writer: Writer, bytes: BitArray) -> Writer {
   let writer = write_bits_msb(writer, num_groups, 15)
   let writer = emit_selectors(writer, num_groups)
   let writer = emit_two_tables(writer, lengths, alphabet_size)
-  emit_huffman_data(writer, symbols, lengths, codes)
+  emit_huffman_data(writer, symbols, codes)
 }
 
 // -- RLE1 forward ------------------------------------------------------
@@ -1432,25 +1433,9 @@ fn build_huffman_lengths(
   symbols: List(Int),
   alphabet_size: Int,
 ) -> dict.Dict(Int, Int) {
-  let freq = count_frequencies(symbols, dict.new())
+  let freq = huf.count_symbols(symbols)
   let freq = pad_min_frequencies(freq, 0, alphabet_size)
   package_merge_lengths(freq, alphabet_size, 17)
-}
-
-fn count_frequencies(
-  symbols: List(Int),
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case symbols {
-    [] -> acc
-    [head, ..rest] -> {
-      let current = case dict.get(acc, head) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      count_frequencies(rest, dict.insert(acc, head, current + 1))
-    }
-  }
 }
 
 fn pad_min_frequencies(
@@ -1608,38 +1593,6 @@ fn collect_lengths(
     HuffInternal(_, left, right) -> {
       let acc = collect_lengths(left, depth + 1, acc)
       collect_lengths(right, depth + 1, acc)
-    }
-  }
-}
-
-// -- canonical Huffman codes ------------------------------------------
-
-fn canonical_codes(lengths: dict.Dict(Int, Int)) -> dict.Dict(Int, Int) {
-  let pairs = dict.to_list(lengths)
-  let sorted =
-    list.sort(pairs, fn(a, b) {
-      case int.compare(a.1, b.1) {
-        order.Eq -> int.compare(a.0, b.0)
-        other -> other
-      }
-    })
-  assign_codes(sorted, 0, 0, dict.new())
-}
-
-fn assign_codes(
-  pairs: List(#(Int, Int)),
-  code: Int,
-  prev_length: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case pairs {
-    [] -> acc
-    [#(sym, length), ..rest] -> {
-      let code = case prev_length {
-        0 -> 0
-        _ -> int.bitwise_shift_left(code, length - prev_length)
-      }
-      assign_codes(rest, code + 1, length, dict.insert(acc, sym, code))
     }
   }
 }
@@ -1827,26 +1780,16 @@ fn emit_length_diff(writer: Writer, previous: Int, target: Int) -> Writer {
 fn emit_huffman_data(
   writer: Writer,
   symbols: List(Int),
-  lengths: dict.Dict(Int, Int),
-  codes: dict.Dict(Int, Int),
+  codes: dict.Dict(Int, #(Int, Int)),
 ) -> Writer {
   case symbols {
     [] -> writer
     [head, ..rest] -> {
-      let code = case dict.get(codes, head) {
-        Ok(v) -> v
-        Error(_) -> 0
+      let #(code, length) = case dict.get(codes, head) {
+        Ok(code) -> code
+        Error(_) -> #(0, 1)
       }
-      let length = case dict.get(lengths, head) {
-        Ok(v) -> v
-        Error(_) -> 1
-      }
-      emit_huffman_data(
-        write_bits_msb(writer, code, length),
-        rest,
-        lengths,
-        codes,
-      )
+      emit_huffman_data(write_bits_msb(writer, code, length), rest, codes)
     }
   }
 }

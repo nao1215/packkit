@@ -256,71 +256,27 @@ fn pick_smallest_block(candidates: List(#(Int, BitArray))) -> BitArray {
   }
 }
 
-/// Try to encode `chunk` as a Huffman-compressed literals block.
-/// Returns None when the chunk has fewer than two distinct bytes (a
-/// trivial RLE case), when the resulting code would exceed zstd's
-/// 11-bit tree-depth limit, or when the encoded form would not fit in
-/// the 10-bit compressed-size field of the 1-stream literals header.
+/// Try to encode `chunk` as a Compressed_Block that holds only
+/// Huffman-coded literals.
 fn try_huffman_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
 ) -> Option(BitArray) {
-  let freqs = count_byte_frequencies(chunk)
-  let distinct = list.length(list.filter(freqs, fn(p) { p.1 > 0 }))
-  case distinct < 2 {
-    True -> None
-    False -> {
-      case build_canonical_lengths(freqs) {
-        Error(_) -> None
-        Ok(#(lengths, max_bits)) ->
-          case max_bits > huffman_max_tree_depth {
-            True -> None
-            False ->
-              // The tree-description serializer picks direct form
-              // when the alphabet streams ≤ 127 weights and the FSE-
-              // compressed form (header byte 0..127 + FSE body)
-              // otherwise.  When even FSE form wouldn't fit the 127-
-              // byte body cap, drop Huffman and let the chunk fall
-              // back to Raw / RLE.
-              case serialize_huffman_tree_unified(lengths) {
-                None -> None
-                Some(tree_bytes) -> {
-                  let code_table = assign_canonical_codes(lengths, max_bits)
-                  let bitstream = encode_huffman_bitstream(chunk, code_table)
-                  let comp_size =
-                    bit_array.byte_size(tree_bytes)
-                    + bit_array.byte_size(bitstream)
-                  case comp_size >= huffman_max_block_compressed {
-                    True -> None
-                    False -> {
-                      let literals_section =
-                        build_compressed_literals_section(
-                          chunk_size,
-                          comp_size,
-                          tree_bytes,
-                          bitstream,
-                        )
-                      // Sequences_Section_Header for 0 sequences is a
-                      // single 0x00 byte; no symbol-mode byte, no FSE
-                      // descriptions, no bitstream.
-                      let block_body =
-                        bit_array.concat([literals_section, <<0x00>>])
-                      let block_body_size = bit_array.byte_size(block_body)
-                      Some(
-                        bit_array.concat([
-                          block_header(block_body_size, 2, is_last),
-                          block_body,
-                        ]),
-                      )
-                    }
-                  }
-                }
-              }
-          }
-      }
-    }
-  }
+  use literals_section <- option.map(huffman_literals_section(chunk, chunk_size))
+  literals_only_block(literals_section, is_last)
+}
+
+/// Wraps a literals section in a Compressed_Block without sequences.  The
+/// Sequences_Section_Header for 0 sequences is a single 0x00 byte; no
+/// symbol-mode byte, no FSE descriptions, no bitstream.
+fn literals_only_block(literals_section: BitArray, is_last: Bool) -> BitArray {
+  let size = bit_array.byte_size(literals_section) + 1
+  bit_array.concat([
+    block_header(size, 2, is_last),
+    literals_section,
+    <<0x00>>,
+  ])
 }
 
 /// Same as `try_huffman_block`, but uses the 4-stream form (literals
@@ -336,82 +292,28 @@ fn try_huffman_block_4stream(
   chunk_size: Int,
   is_last: Bool,
 ) -> Option(BitArray) {
-  let freqs = count_byte_frequencies(chunk)
-  let distinct = list.length(list.filter(freqs, fn(p) { p.1 > 0 }))
-  case distinct < 2 {
-    True -> None
-    False ->
-      case build_canonical_lengths(freqs) {
-        Error(_) -> None
-        Ok(#(lengths, max_bits)) ->
-          case max_bits > huffman_max_tree_depth {
-            True -> None
-            False ->
-              case serialize_huffman_tree_unified(lengths) {
-                None -> None
-                Some(tree_bytes) -> {
-                  let code_table = assign_canonical_codes(lengths, max_bits)
-                  let parts = split_chunk_4(chunk, chunk_size)
-                  let #(p1, p2, p3, p4) = parts
-                  let s1 = encode_huffman_bitstream(p1, code_table)
-                  let s2 = encode_huffman_bitstream(p2, code_table)
-                  let s3 = encode_huffman_bitstream(p3, code_table)
-                  let s4 = encode_huffman_bitstream(p4, code_table)
-                  let s1_size = bit_array.byte_size(s1)
-                  let s2_size = bit_array.byte_size(s2)
-                  let s3_size = bit_array.byte_size(s3)
-                  let s4_size = bit_array.byte_size(s4)
-                  // Jump table sizes must each fit in 16 bits so the
-                  // decoder can read them as little-endian u16s.
-                  case
-                    s1_size > 0xFFFF || s2_size > 0xFFFF || s3_size > 0xFFFF
-                  {
-                    True -> None
-                    False -> {
-                      let jump_table = <<
-                        s1_size:little-size(16),
-                        s2_size:little-size(16),
-                        s3_size:little-size(16),
-                      >>
-                      let comp_size =
-                        bit_array.byte_size(tree_bytes)
-                        + 6
-                        + s1_size
-                        + s2_size
-                        + s3_size
-                        + s4_size
-                      case comp_size > huffman_4stream_max_compressed {
-                        True -> None
-                        False -> {
-                          let literals_section =
-                            build_compressed_literals_section_4stream(
-                              chunk_size,
-                              comp_size,
-                              tree_bytes,
-                              jump_table,
-                              s1,
-                              s2,
-                              s3,
-                              s4,
-                            )
-                          let block_body =
-                            bit_array.concat([literals_section, <<0x00>>])
-                          let block_body_size = bit_array.byte_size(block_body)
-                          Some(
-                            bit_array.concat([
-                              block_header(block_body_size, 2, is_last),
-                              block_body,
-                            ]),
-                          )
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-          }
-      }
-  }
+  use #(tree_bytes, code_table) <- option.then(huffman_table(chunk))
+  let #(p1, p2, p3, p4) = split_chunk_4(chunk, chunk_size)
+  let s1 = encode_huffman_bitstream(p1, code_table)
+  let s2 = encode_huffman_bitstream(p2, code_table)
+  let s3 = encode_huffman_bitstream(p3, code_table)
+  let s4 = encode_huffman_bitstream(p4, code_table)
+  // The parts are at most 4 KiB, so each size fits the 16-bit fields the
+  // decoder reads.
+  let jump_table = <<
+    bit_array.byte_size(s1):little-size(16),
+    bit_array.byte_size(s2):little-size(16),
+    bit_array.byte_size(s3):little-size(16),
+  >>
+  let payload = bit_array.concat([tree_bytes, jump_table, s1, s2, s3, s4])
+  let comp_size = bit_array.byte_size(payload)
+  use <- bool.guard(
+    when: comp_size > huffman_4stream_max_compressed,
+    return: None,
+  )
+  build_compressed_literals_section_4stream(chunk_size, comp_size, payload)
+  |> literals_only_block(is_last)
+  |> Some
 }
 
 fn split_chunk_4(
@@ -439,12 +341,7 @@ fn split_chunk_4(
 fn build_compressed_literals_section_4stream(
   regen_size: Int,
   comp_size: Int,
-  tree_bytes: BitArray,
-  jump_table: BitArray,
-  s1: BitArray,
-  s2: BitArray,
-  s3: BitArray,
-  s4: BitArray,
+  payload: BitArray,
 ) -> BitArray {
   // Header layout (matches `parse_compressed_literals_header`
   // size_format = 2):
@@ -471,176 +368,37 @@ fn build_compressed_literals_section_4stream(
       0xFF,
     )
   let b3 = int.bitwise_and(int.bitwise_shift_right(comp_size, 6), 0xFF)
-  bit_array.concat([<<b0, b1, b2, b3>>, tree_bytes, jump_table, s1, s2, s3, s4])
+  bit_array.concat([<<b0, b1, b2, b3>>, payload])
 }
 
 // -- Huffman literals support ------------------------------------------
 
-/// Count `chunk`'s byte frequencies as a list of `#(symbol, count)`
-/// pairs for symbols 0..255 in ascending order.  Symbols with zero
-/// occurrences are kept (they're filtered before tree building) so the
-/// caller can iterate the full 0..255 range without separate handling.
-fn count_byte_frequencies(chunk: BitArray) -> List(#(Int, Int)) {
-  let initial = empty_freq_dict(0, dict.new())
-  let table = collect_frequencies(chunk, initial)
-  count_freqs_to_list(table, 0, [])
-}
-
-fn empty_freq_dict(
-  symbol: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case symbol {
-    256 -> acc
-    _ -> empty_freq_dict(symbol + 1, dict.insert(acc, symbol, 0))
-  }
-}
-
-fn collect_frequencies(
+/// Builds the Huffman code of `chunk` and returns the serialized tree
+/// description with the `symbol → #(code, length)` table.  Returns `None`
+/// when `chunk` has fewer than two distinct bytes (a trivial RLE case),
+/// when the code would exceed zstd's 11-bit tree-depth limit, or when no
+/// form of the tree description fits, so the caller falls back to Raw or
+/// RLE.
+fn huffman_table(
   chunk: BitArray,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case chunk {
-    <<byte, rest:bytes>> -> {
-      let current = case dict.get(acc, byte) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      collect_frequencies(rest, dict.insert(acc, byte, current + 1))
-    }
-    _ -> acc
-  }
-}
-
-fn count_freqs_to_list(
-  table: dict.Dict(Int, Int),
-  symbol: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case symbol {
-    256 -> list.reverse(acc)
-    _ -> {
-      let count = case dict.get(table, symbol) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      count_freqs_to_list(table, symbol + 1, [#(symbol, count), ..acc])
-    }
-  }
-}
-
-type HuffNode {
-  HuffLeaf(symbol: Int)
-  HuffInternal(left: HuffNode, right: HuffNode)
-}
-
-/// Build canonical Huffman code lengths for `freqs`, returning a list
-/// of 256 lengths (0 for unused symbols).  Standard Huffman tree
-/// construction via insertion-sort; bails out with `Error(Nil)` when
-/// the resulting tree exceeds the 11-bit depth limit so the caller
-/// can fall back to Raw / RLE.
-fn build_canonical_lengths(
-  freqs: List(#(Int, Int)),
-) -> Result(#(List(Int), Int), Nil) {
-  let active =
-    list.filter_map(freqs, fn(p) {
-      case p.1 > 0 {
-        True -> Ok(#(p.1, HuffLeaf(p.0)))
-        False -> Error(Nil)
+) -> Option(#(BitArray, dict.Dict(Int, #(Int, Int)))) {
+  let freqs = huf.count_bytes(chunk)
+  use <- bool.guard(when: dict.size(freqs) < 2, return: None)
+  let lengths =
+    dict.to_list(freqs)
+    |> list.map(fn(pair) { #(pair.1, pair.0) })
+    |> list.sort(fn(a, b) {
+      case int.compare(a.0, b.0) {
+        order.Eq -> int.compare(a.1, b.1)
+        other -> other
       }
     })
-  let sorted = list.sort(active, fn(a, b) { int.compare(a.0, b.0) })
-  case sorted {
-    [] -> Error(Nil)
-    [#(_, single_node)] -> {
-      // Single distinct symbol — emit a 1-bit code so the canonical
-      // assignment has at least one bit to allocate.
-      let single = case single_node {
-        HuffLeaf(s) -> s
-        _ -> 0
-      }
-      let lengths = build_length_list(dict.insert(dict.new(), single, 1), 0, [])
-      Ok(#(lengths, 1))
-    }
-    _ -> {
-      let root = huffman_merge(sorted)
-      let lengths_dict = extract_lengths(root, 0, dict.new())
-      let max_bits = max_length_in_dict(lengths_dict)
-      let lengths = build_length_list(lengths_dict, 0, [])
-      Ok(#(lengths, max_bits))
-    }
-  }
-}
-
-fn huffman_merge(nodes: List(#(Int, HuffNode))) -> HuffNode {
-  case nodes {
-    [#(_, single)] -> single
-    [a, b, ..rest] -> {
-      let combined = #(a.0 + b.0, HuffInternal(a.1, b.1))
-      huffman_merge(insert_node_sorted(combined, rest))
-    }
-    _ -> HuffLeaf(0)
-  }
-}
-
-fn insert_node_sorted(
-  item: #(Int, HuffNode),
-  nodes: List(#(Int, HuffNode)),
-) -> List(#(Int, HuffNode)) {
-  case nodes {
-    [] -> [item]
-    [head, ..rest] ->
-      case item.0 <= head.0 {
-        True -> [item, head, ..rest]
-        False -> [head, ..insert_node_sorted(item, rest)]
-      }
-  }
-}
-
-fn extract_lengths(
-  node: HuffNode,
-  depth: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case node {
-    HuffLeaf(sym) -> {
-      let d = case depth {
-        0 -> 1
-        _ -> depth
-      }
-      dict.insert(acc, sym, d)
-    }
-    HuffInternal(l, r) -> {
-      let acc = extract_lengths(l, depth + 1, acc)
-      extract_lengths(r, depth + 1, acc)
-    }
-  }
-}
-
-fn max_length_in_dict(lengths: dict.Dict(Int, Int)) -> Int {
-  dict.fold(lengths, 0, fn(acc, _key, value) {
-    case value > acc {
-      True -> value
-      False -> acc
-    }
-  })
-}
-
-fn build_length_list(
-  lengths: dict.Dict(Int, Int),
-  symbol: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case symbol {
-    256 -> list.reverse(acc)
-    _ -> {
-      let len = case dict.get(lengths, symbol) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      build_length_list(lengths, symbol + 1, [len, ..acc])
-    }
-  }
+    |> huf.code_lengths
+    |> huf.length_list(256)
+  let max_bits = list.fold(lengths, 0, int.max)
+  use <- bool.guard(when: max_bits > huffman_max_tree_depth, return: None)
+  use tree_bytes <- option.map(serialize_huffman_tree(lengths, max_bits))
+  #(tree_bytes, assign_canonical_codes(lengths, max_bits))
 }
 
 /// Build the encoder's `symbol → #(code_value, num_bits)` table from
@@ -845,7 +603,7 @@ fn try_serialize_huffman_tree_fse(serialized: List(Int)) -> Option(BitArray) {
 
 fn fse_encode_weight_stream(weights: List(Int)) -> Result(BitArray, Nil) {
   let total = list.length(weights)
-  let counts = tally_fse_weights(weights, dict.new())
+  let counts = huf.count_symbols(weights)
   let max_used = highest_used_fse_weight(counts)
   case max_used < 0 {
     True -> Error(Nil)
@@ -860,22 +618,6 @@ fn fse_encode_weight_stream(weights: List(Int)) -> Result(BitArray, Nil) {
           Ok(bit_array.concat([header, bitstream]))
         }
       }
-  }
-}
-
-fn tally_fse_weights(
-  weights: List(Int),
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case weights {
-    [] -> acc
-    [w, ..rest] -> {
-      let curr = case dict.get(acc, w) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      tally_fse_weights(rest, dict.insert(acc, w, curr + 1))
-    }
   }
 }
 
@@ -1435,8 +1177,10 @@ fn fse_encode_transitions(
 /// otherwise falls back to the FSE-compressed form.  Returns `None`
 /// when neither form fits — the caller drops Huffman for the chunk
 /// and emits a Raw / RLE block instead.
-fn serialize_huffman_tree_unified(lengths: List(Int)) -> Option(BitArray) {
-  let max_bits = list.fold(lengths, 0, int.max)
+fn serialize_huffman_tree(
+  lengths: List(Int),
+  max_bits: Int,
+) -> Option(BitArray) {
   let weights =
     list.map(lengths, fn(l) {
       case l {
@@ -2375,7 +2119,7 @@ fn encode_literals_section_choice(
     literals_size >= huffman_min_input_size
     && literals_size <= huffman_1stream_max_regen
   {
-    True -> build_huffman_literals_section_only(literals, literals_size)
+    True -> huffman_literals_section(literals, literals_size)
     False -> None
   }
   let candidates = case huff {
@@ -2414,48 +2158,27 @@ fn build_rle_literals_section(byte: Int, size: Int) -> BitArray {
   bit_array.concat([<<b0, b1, b2>>, <<byte>>])
 }
 
-/// Same Huffman 1-stream literals section the existing
-/// `try_huffman_block` builds — exposed here without the surrounding
-/// Sequences_Section so a sequences-encoding block can reuse it as
-/// just the literals portion.
-fn build_huffman_literals_section_only(
+/// Builds the 1-stream Huffman literals section of `chunk`, or `None`
+/// when `chunk` has no usable code or the section would not fit in the
+/// 10-bit compressed-size field.
+fn huffman_literals_section(
   chunk: BitArray,
   chunk_size: Int,
 ) -> Option(BitArray) {
-  let freqs = count_byte_frequencies(chunk)
-  let distinct = list.length(list.filter(freqs, fn(p) { p.1 > 0 }))
-  case distinct < 2 {
-    True -> None
-    False ->
-      case build_canonical_lengths(freqs) {
-        Error(_) -> None
-        Ok(#(lengths, max_bits)) ->
-          case max_bits > huffman_max_tree_depth {
-            True -> None
-            False ->
-              case serialize_huffman_tree_unified(lengths) {
-                None -> None
-                Some(tree_bytes) -> {
-                  let code_table = assign_canonical_codes(lengths, max_bits)
-                  let bitstream = encode_huffman_bitstream(chunk, code_table)
-                  let comp_size =
-                    bit_array.byte_size(tree_bytes)
-                    + bit_array.byte_size(bitstream)
-                  case comp_size >= huffman_max_block_compressed {
-                    True -> None
-                    False ->
-                      Some(build_compressed_literals_section(
-                        chunk_size,
-                        comp_size,
-                        tree_bytes,
-                        bitstream,
-                      ))
-                  }
-                }
-              }
-          }
-      }
-  }
+  use #(tree_bytes, code_table) <- option.then(huffman_table(chunk))
+  let bitstream = encode_huffman_bitstream(chunk, code_table)
+  let comp_size =
+    bit_array.byte_size(tree_bytes) + bit_array.byte_size(bitstream)
+  use <- bool.guard(
+    when: comp_size >= huffman_max_block_compressed,
+    return: None,
+  )
+  Some(build_compressed_literals_section(
+    chunk_size,
+    comp_size,
+    tree_bytes,
+    bitstream,
+  ))
 }
 
 /// Decode a Zstandard frame using explicit limits.  Per RFC 8478 §3,

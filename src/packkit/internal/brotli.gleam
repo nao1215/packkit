@@ -54,6 +54,7 @@ import packkit/internal/brotli_context as brotli_ctx
 import packkit/internal/brotli_dictionary as brotli_dict
 import packkit/internal/brotli_transform as brotli_xfm
 import packkit/internal/bytes
+import packkit/internal/huf
 import packkit/internal/lz77
 import packkit/limit
 
@@ -463,7 +464,7 @@ fn emit_complex_huffman_descriptor(
   // to 5 bits — that's all the fixed CL-code-length lookup can
   // encode).
   let cl_lengths_dict = build_cl_huffman_lengths(cl_freqs)
-  let cl_lengths_list = cl_length_list(cl_lengths_dict)
+  let cl_lengths_list = huf.length_list(cl_lengths_dict, 18)
 
   // Pick HSKIP: choose the leading prefix of `cl_code_order` whose
   // length entries we can omit (i.e. they're zero).  HSKIP must be
@@ -923,78 +924,6 @@ fn assign_lengths_to_symbols(
   }
 }
 
-type BrNode {
-  BrLeaf(symbol: Int)
-  BrInternal(left: BrNode, right: BrNode)
-}
-
-fn br_merge(nodes: List(#(Int, BrNode))) -> BrNode {
-  case nodes {
-    [#(_, single)] -> single
-    [a, b, ..rest] -> {
-      let combined = #(a.0 + b.0, BrInternal(a.1, b.1))
-      br_merge(insert_brnode_sorted(combined, rest))
-    }
-    _ -> BrLeaf(0)
-  }
-}
-
-fn insert_brnode_sorted(
-  item: #(Int, BrNode),
-  nodes: List(#(Int, BrNode)),
-) -> List(#(Int, BrNode)) {
-  case nodes {
-    [] -> [item]
-    [head, ..rest] ->
-      case item.0 <= head.0 {
-        True -> [item, head, ..rest]
-        False -> [head, ..insert_brnode_sorted(item, rest)]
-      }
-  }
-}
-
-fn br_extract_lengths(
-  node: BrNode,
-  depth: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case node {
-    BrLeaf(sym) -> {
-      let length = case depth {
-        0 -> 1
-        _ -> depth
-      }
-      dict.insert(acc, sym, length)
-    }
-    BrInternal(l, r) -> {
-      let acc = br_extract_lengths(l, depth + 1, acc)
-      br_extract_lengths(r, depth + 1, acc)
-    }
-  }
-}
-
-fn cl_length_list(d: dict.Dict(Int, Int)) -> List(Int) {
-  // 18-entry list, indices 0..17.
-  cl_length_list_loop(d, 0, [])
-}
-
-fn cl_length_list_loop(
-  d: dict.Dict(Int, Int),
-  idx: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case idx >= 18 {
-    True -> list.reverse(acc)
-    False -> {
-      let len = case dict.get(d, idx) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      cl_length_list_loop(d, idx + 1, [len, ..acc])
-    }
-  }
-}
-
 fn emit_rle_via_cl(
   writer: BitWriter,
   rle: List(RleAtom),
@@ -1039,65 +968,16 @@ fn emit_cl_code(
 // by falling back to the uncompressed path).
 
 fn build_literal_huffman_lengths(bytes: BitArray) -> Result(List(Int), Nil) {
-  let freqs = brotli_byte_freqs(bytes, dict.new())
-  let distinct = dict.fold(freqs, 0, fn(acc, _k, _v) { acc + 1 })
-  case distinct < 2 {
+  let freqs = huf.count_bytes(bytes)
+  case dict.size(freqs) < 2 {
     True -> Error(Nil)
-    False -> {
-      let pairs =
-        dict.fold(freqs, [], fn(acc, sym, count) {
-          case count > 0 {
-            True -> [#(count, sym), ..acc]
-            False -> acc
-          }
-        })
-      let sorted = list.sort(pairs, fn(a, b) { int.compare(a.0, b.0) })
-      let nodes = list.map(sorted, fn(p) { #(p.0, BrLeaf(p.1)) })
-      let root = br_merge(nodes)
-      let dict_lengths = br_extract_lengths(root, 0, dict.new())
-      Ok(build_literal_length_list(dict_lengths, 0, []))
-    }
-  }
-}
-
-fn brotli_byte_freqs(
-  bytes: BitArray,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case bytes {
-    <<b, rest:bytes>> -> {
-      let cur = case dict.get(acc, b) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      brotli_byte_freqs(rest, dict.insert(acc, b, cur + 1))
-    }
-    _ -> acc
-  }
-}
-
-fn build_literal_length_list(
-  d: dict.Dict(Int, Int),
-  idx: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case idx >= 256 {
-    True -> list.reverse(acc)
-    False -> {
-      let len = case dict.get(d, idx) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      build_literal_length_list(d, idx + 1, [len, ..acc])
-    }
+    False -> Ok(build_alphabet_lengths(freqs, 256))
   }
 }
 
 // Canonical Huffman code assignment matching the decoder's
 // `assign_canonical` (and the single-symbol fast path in
-// `canonicalise_from_pairs`): sort by `(length asc, symbol asc)` and
-// assign codes via the standard "shift on length change, +1 per step"
-// recurrence.  Returns `dict[symbol] = #(code, length)`.
+// `canonicalise_from_pairs`).  Returns `dict[symbol] = #(code, length)`.
 //
 // **Single-symbol special case**: when only one symbol has a non-zero
 // declared length, the decoder treats it as a length-0 (zero-bit) code
@@ -1118,41 +998,7 @@ fn assign_brotli_canonical_codes(
     })
   case pairs {
     [#(sym, _)] -> dict.from_list([#(sym, #(0, 0))])
-    _ -> {
-      let by_sym =
-        list.sort(pairs, fn(a, b) {
-          let #(sa, _) = a
-          let #(sb, _) = b
-          int.compare(sa, sb)
-        })
-      let by_len =
-        list.sort(by_sym, fn(a, b) {
-          let #(_, la) = a
-          let #(_, lb) = b
-          int.compare(la, lb)
-        })
-      assign_canonical_loop(by_len, 0, 0, dict.new())
-    }
-  }
-}
-
-fn assign_canonical_loop(
-  pairs: List(#(Int, Int)),
-  next_code: Int,
-  prev_length: Int,
-  acc: dict.Dict(Int, #(Int, Int)),
-) -> dict.Dict(Int, #(Int, Int)) {
-  case pairs {
-    [] -> acc
-    [#(sym, len), ..rest] -> {
-      let shifted = int.bitwise_shift_left(next_code, len - prev_length)
-      assign_canonical_loop(
-        rest,
-        shifted + 1,
-        len,
-        dict.insert(acc, sym, #(shifted, len)),
-      )
-    }
+    _ -> huf.canonical_codes(pairs)
   }
 }
 
@@ -1298,10 +1144,7 @@ fn build_alphabet_lengths(
     }
     _ -> {
       let sorted = list.sort(pairs, fn(a, b) { int.compare(a.0, b.0) })
-      let nodes = list.map(sorted, fn(p) { #(p.0, BrLeaf(p.1)) })
-      let root = br_merge(nodes)
-      let dict_lengths = br_extract_lengths(root, 0, dict.new())
-      build_length_list_for_alphabet(dict_lengths, 0, alphabet_size, [])
+      huf.length_list(huf.code_lengths(sorted), alphabet_size)
     }
   }
 }
@@ -1340,24 +1183,6 @@ fn replace_length_loop(
         False -> head
       }
       replace_length_loop(rest, idx, value, cur + 1, [next, ..acc])
-    }
-  }
-}
-
-fn build_length_list_for_alphabet(
-  d: dict.Dict(Int, Int),
-  idx: Int,
-  alphabet_size: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case idx >= alphabet_size {
-    True -> list.reverse(acc)
-    False -> {
-      let len = case dict.get(d, idx) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      build_length_list_for_alphabet(d, idx + 1, alphabet_size, [len, ..acc])
     }
   }
 }

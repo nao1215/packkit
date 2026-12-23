@@ -25,6 +25,7 @@ import gleam/order
 import gleam/result
 import packkit/codec
 import packkit/internal/bytes
+import packkit/internal/huf
 import packkit/internal/lz77
 import packkit/limit
 
@@ -1382,233 +1383,62 @@ const dist_alphabet_size: Int = 30
 
 const cl_alphabet_size: Int = 19
 
-fn token_frequencies(tokens: List(Token)) -> #(List(Int), List(Int)) {
-  let lit_freqs = list.repeat(0, lit_alphabet_size)
-  let dist_freqs = list.repeat(0, dist_alphabet_size)
-  token_freq_loop(tokens, lit_freqs, dist_freqs)
-}
-
-fn token_freq_loop(
+fn token_frequencies(
   tokens: List(Token),
-  lit_freqs: List(Int),
-  dist_freqs: List(Int),
-) -> #(List(Int), List(Int)) {
+  lit_freqs: dict.Dict(Int, Int),
+  dist_freqs: dict.Dict(Int, Int),
+) -> #(dict.Dict(Int, Int), dict.Dict(Int, Int)) {
   case tokens {
     [] -> #(lit_freqs, dist_freqs)
     [TokLit(v), ..rest] ->
-      token_freq_loop(rest, bump_index(lit_freqs, v), dist_freqs)
+      token_frequencies(rest, bump(lit_freqs, v), dist_freqs)
     [TokMatch(length: l, distance: d), ..rest] -> {
       let #(lit_sym, _, _) = length_code(l)
       let #(dist_sym, _, _) = distance_code(d)
-      token_freq_loop(
+      token_frequencies(
         rest,
-        bump_index(lit_freqs, lit_sym),
-        bump_index(dist_freqs, dist_sym),
+        bump(lit_freqs, lit_sym),
+        bump(dist_freqs, dist_sym),
       )
     }
   }
 }
 
-fn bump_index(values: List(Int), index: Int) -> List(Int) {
-  set_index(values, index, list_get(values, index, 0) + 1)
+fn bump(freqs: dict.Dict(Int, Int), symbol: Int) -> dict.Dict(Int, Int) {
+  case dict.get(freqs, symbol) {
+    Ok(count) -> dict.insert(freqs, symbol, count + 1)
+    Error(Nil) -> dict.insert(freqs, symbol, 1)
+  }
 }
 
 // -- Huffman code lengths -----------------------------------------------
 //
-// Standard top-down Huffman: each leaf is a `(weight, HuffTree)` pair,
-// the lightest two are repeatedly merged until one tree remains, and
-// the depth of each leaf becomes its code length.  Insertion-sort keeps
-// the working list ascending so the merge step is O(1) amortised on
-// inputs that don't already saturate the 15-bit cap.
-
-type HuffTree {
-  HLeaf(symbol: Int)
-  HNode(left: HuffTree, right: HuffTree)
-}
+// Symbols with equal frequencies are ordered by number, so the code only
+// depends on the frequencies.
 
 /// Build code lengths for an alphabet of `alphabet_size` symbols given
-/// their frequencies (zero-frequency symbols get length 0).  Returns
-/// `Error(Nil)` when the natural Huffman tree would exceed `max_len`
+/// the frequencies of the symbols that occur, of which there must be at
+/// least one.  The other symbols get length 0.  Returns `Error(Nil)` when the natural Huffman tree would exceed `max_len`
 /// bits so the caller can fall back to a different block strategy.
 fn huffman_code_lengths(
-  freqs: List(Int),
+  freqs: dict.Dict(Int, Int),
   alphabet_size: Int,
   max_len: Int,
 ) -> Result(List(Int), Nil) {
-  let nonzero = collect_nonzero(freqs, 0, [])
-  case nonzero {
-    [] ->
-      // An alphabet with no active symbols still needs a 0-length
-      // length vector so the dynamic header parses correctly.
-      Ok(list.repeat(0, alphabet_size))
-    [#(sym, _)] ->
-      // A single-symbol code is technically illegal in RFC 1951 (every
-      // alphabet must have at least two codes) but the decoder handles
-      // it specially in `build_tree`; the encoder mirrors that by
-      // assigning the lone symbol length 1.
-      Ok(make_length_vector(alphabet_size, [#(sym, 1)]))
-    _ -> {
-      let sorted_initial = sort_nonzero_pairs(nonzero)
-      let leaves =
-        list.map(sorted_initial, fn(pair) {
-          let #(sym, freq) = pair
-          #(freq, HLeaf(sym))
-        })
-      let tree = combine_huffman(leaves)
-      let lengths = collect_huffman_lengths(tree, 0, [])
-      case list_max(lengths, 0) > max_len {
-        True -> Error(Nil)
-        False -> Ok(make_length_vector(alphabet_size, lengths))
-      }
-    }
-  }
-}
-
-fn collect_nonzero(
-  freqs: List(Int),
-  index: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case freqs {
-    [] -> list.reverse(acc)
-    [0, ..rest] -> collect_nonzero(rest, index + 1, acc)
-    [n, ..rest] -> collect_nonzero(rest, index + 1, [#(index, n), ..acc])
-  }
-}
-
-fn sort_nonzero_pairs(pairs: List(#(Int, Int))) -> List(#(Int, Int)) {
-  list.sort(pairs, fn(a, b) {
-    let #(sym_a, freq_a) = a
-    let #(sym_b, freq_b) = b
-    case int.compare(freq_a, freq_b) {
-      order.Eq -> int.compare(sym_a, sym_b)
-      ord -> ord
-    }
-  })
-}
-
-fn combine_huffman(nodes: List(#(Int, HuffTree))) -> HuffTree {
-  case nodes {
-    [] -> HLeaf(0)
-    [#(_, tree)] -> tree
-    [#(w1, t1), #(w2, t2), ..rest] ->
-      combine_huffman(insert_sorted_node(#(w1 + w2, HNode(t1, t2)), rest))
-  }
-}
-
-fn insert_sorted_node(
-  item: #(Int, HuffTree),
-  rest: List(#(Int, HuffTree)),
-) -> List(#(Int, HuffTree)) {
-  let #(w, _) = item
-  case rest {
-    [] -> [item]
-    [head, ..tail] -> {
-      let #(hw, _) = head
-      case w <= hw {
-        True -> [item, ..rest]
-        False -> [head, ..insert_sorted_node(item, tail)]
-      }
-    }
-  }
-}
-
-fn collect_huffman_lengths(
-  tree: HuffTree,
-  depth: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case tree {
-    HLeaf(sym) -> [#(sym, depth), ..acc]
-    HNode(left, right) ->
-      collect_huffman_lengths(
-        right,
-        depth + 1,
-        collect_huffman_lengths(left, depth + 1, acc),
-      )
-  }
-}
-
-fn list_max(pairs: List(#(Int, Int)), best: Int) -> Int {
-  case pairs {
-    [] -> best
-    [#(_, n), ..rest] ->
-      case n > best {
-        True -> list_max(rest, n)
-        False -> list_max(rest, best)
-      }
-  }
-}
-
-fn make_length_vector(
-  alphabet_size: Int,
-  pairs: List(#(Int, Int)),
-) -> List(Int) {
-  let lookup = dict.from_list(pairs)
-  make_length_vector_loop(alphabet_size, 0, lookup, [])
-}
-
-fn make_length_vector_loop(
-  size: Int,
-  index: Int,
-  lookup: dict.Dict(Int, Int),
-  acc: List(Int),
-) -> List(Int) {
-  case index >= size {
-    True -> list.reverse(acc)
-    False -> {
-      let value = case dict.get(lookup, index) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      make_length_vector_loop(size, index + 1, lookup, [value, ..acc])
-    }
-  }
-}
-
-// -- canonical codes from lengths ---------------------------------------
-
-/// Map symbol → `(code_value, code_length)` for every symbol with
-/// non-zero length, using the canonical-Huffman recurrence.  Symbols
-/// with length 0 are omitted from the result.
-fn canonical_codes_from_lengths(
-  lengths: List(Int),
-) -> dict.Dict(Int, #(Int, Int)) {
-  let pairs = enumerate_lengths(lengths, 0, [])
-  let active =
-    list.filter(pairs, fn(p) {
-      let #(_, len) = p
-      len > 0
-    })
-  let sorted =
-    list.sort(active, fn(a, b) {
-      let #(sa, la) = a
-      let #(sb, lb) = b
-      case int.compare(la, lb) {
-        order.Eq -> int.compare(sa, sb)
-        ord -> ord
+  let lengths =
+    dict.to_list(freqs)
+    |> list.map(fn(pair) { #(pair.1, pair.0) })
+    |> list.sort(fn(a, b) {
+      case int.compare(a.0, b.0) {
+        order.Eq -> int.compare(a.1, b.1)
+        other -> other
       }
     })
-  assign_canonical(sorted, 0, 0, dict.new())
-}
-
-fn assign_canonical(
-  remaining: List(#(Int, Int)),
-  code: Int,
-  prev_len: Int,
-  acc: dict.Dict(Int, #(Int, Int)),
-) -> dict.Dict(Int, #(Int, Int)) {
-  case remaining {
-    [] -> acc
-    [#(sym, len), ..rest] -> {
-      let shifted = int.bitwise_shift_left(code, len - prev_len)
-      assign_canonical(
-        rest,
-        shifted + 1,
-        len,
-        dict.insert(acc, sym, #(shifted, len)),
-      )
-    }
+    |> huf.code_lengths
+    |> huf.length_list(alphabet_size)
+  case list.fold(lengths, 0, int.max) > max_len {
+    True -> Error(Nil)
+    False -> Ok(lengths)
   }
 }
 
@@ -1696,34 +1526,33 @@ fn emit_nonzero_run(value: Int, remaining: Int, acc: List(CLOp)) -> List(CLOp) {
 
 // -- code-length-code Huffman -------------------------------------------
 
-fn cl_frequencies(rle: List(CLOp)) -> List(Int) {
-  cl_freq_loop(rle, list.repeat(0, cl_alphabet_size))
-}
-
-fn cl_freq_loop(rle: List(CLOp), freqs: List(Int)) -> List(Int) {
-  case rle {
-    [] -> freqs
-    [CLLit(v), ..rest] -> cl_freq_loop(rest, bump_index(freqs, v))
-    [CLCopy(_), ..rest] -> cl_freq_loop(rest, bump_index(freqs, 16))
-    [CLZero3(_), ..rest] -> cl_freq_loop(rest, bump_index(freqs, 17))
-    [CLZero11(_), ..rest] -> cl_freq_loop(rest, bump_index(freqs, 18))
-  }
+fn cl_frequencies(rle: List(CLOp)) -> dict.Dict(Int, Int) {
+  list.map(rle, fn(op) {
+    case op {
+      CLLit(v) -> v
+      CLCopy(_) -> 16
+      CLZero3(_) -> 17
+      CLZero11(_) -> 18
+    }
+  })
+  |> huf.count_symbols
 }
 
 // -- dynamic block writer -----------------------------------------------
 
 fn build_dynamic_block(tokens: List(Token)) -> Result(BitArray, Nil) {
-  let #(lit_freqs, dist_freqs) = token_frequencies(tokens)
+  let #(lit_freqs, dist_freqs) =
+    token_frequencies(tokens, dict.new(), dict.new())
   // Every block must end with the end-of-block symbol (256), so its
   // frequency is at least 1 even if it wasn't seen in the token stream.
-  let lit_freqs = bump_index(lit_freqs, 256)
+  let lit_freqs = bump(lit_freqs, 256)
   // The distance alphabet must carry at least one code so the decoder
   // can build a tree.  When the LZ77 pass produced no matches we
   // synthesize a phantom frequency at symbol 0 — the decoder will
   // build a 1-symbol tree but no token ever references it.
-  let dist_freqs = case any_nonzero(dist_freqs) {
-    True -> dist_freqs
-    False -> bump_index(dist_freqs, 0)
+  let dist_freqs = case dict.is_empty(dist_freqs) {
+    True -> bump(dist_freqs, 0)
+    False -> dist_freqs
   }
 
   use lit_lengths <- result.try(huffman_code_lengths(
@@ -1740,12 +1569,11 @@ fn build_dynamic_block(tokens: List(Token)) -> Result(BitArray, Nil) {
   emit_dynamic_block(tokens, lit_lengths, dist_lengths)
 }
 
-fn any_nonzero(values: List(Int)) -> Bool {
-  case values {
-    [] -> False
-    [0, ..rest] -> any_nonzero(rest)
-    _ -> True
-  }
+// Symbols with length 0 have no code.
+fn canonical_codes(lengths: List(Int)) -> dict.Dict(Int, #(Int, Int)) {
+  enumerate_lengths(lengths, 0, [])
+  |> list.filter(fn(pair) { pair.1 > 0 })
+  |> huf.canonical_codes
 }
 
 fn emit_dynamic_block(
@@ -1753,11 +1581,11 @@ fn emit_dynamic_block(
   lit_lengths: List(Int),
   dist_lengths: List(Int),
 ) -> Result(BitArray, Nil) {
-  let lit_codes = canonical_codes_from_lengths(lit_lengths)
-  let dist_codes = canonical_codes_from_lengths(dist_lengths)
+  let lit_codes = canonical_codes(lit_lengths)
+  let dist_codes = canonical_codes(dist_lengths)
 
-  let hlit = max_int(last_nonzero_index(lit_lengths, 0, -1) + 1, 257)
-  let hdist = max_int(last_nonzero_index(dist_lengths, 0, -1) + 1, 1)
+  let hlit = int.max(last_nonzero_index(lit_lengths, 0, -1) + 1, 257)
+  let hdist = int.max(last_nonzero_index(dist_lengths, 0, -1) + 1, 1)
 
   let combined =
     list.append(
@@ -1778,10 +1606,10 @@ fn emit_dynamic_block(
     cl_alphabet_size,
     7,
   ))
-  let cl_codes = canonical_codes_from_lengths(cl_lengths)
+  let cl_codes = canonical_codes(cl_lengths)
 
   let order = code_length_order()
-  let hclen = max_int(highest_present_clcl(cl_lengths, order, 0, -1) + 1, 4)
+  let hclen = int.max(highest_present_clcl(cl_lengths, order, 0, -1) + 1, 4)
 
   let writer =
     new_writer()
@@ -1828,13 +1656,6 @@ fn highest_present_clcl(
         0 -> highest_present_clcl(lengths, rest, index + 1, best)
         _ -> highest_present_clcl(lengths, rest, index + 1, index)
       }
-  }
-}
-
-fn max_int(a: Int, b: Int) -> Int {
-  case a > b {
-    True -> a
-    False -> b
   }
 }
 
