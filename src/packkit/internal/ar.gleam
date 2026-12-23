@@ -220,102 +220,61 @@ fn parse_header(block: BitArray) -> Result(ParsedRecord, archive.ArchiveError) {
   use raw_name <- result.try(bytes_to_string(raw_name_bits))
   let trimmed_name = string.trim_end(raw_name)
 
-  use mtime <- result.try(read_decimal_field(block, 16, 12))
-  use uid <- result.try(read_decimal_field(block, 28, 6))
-  use gid <- result.try(read_decimal_field(block, 34, 6))
-  use mode <- result.try(read_octal_field(block, 40, 8))
-  use size <- result.try(read_decimal_field(block, 48, 10))
+  let decimal = fn(offset, width) {
+    read_number_field(block, offset, width, int.parse, "decimal")
+  }
+  use mtime <- result.try(decimal(16, 12))
+  use uid <- result.try(decimal(28, 6))
+  use gid <- result.try(decimal(34, 6))
+  use mode <- result.try(read_number_field(
+    block,
+    40,
+    8,
+    int.base_parse(_, 8),
+    "octal",
+  ))
+  use size <- result.try(decimal(48, 10))
   use ending_bits <- result.try(slice_or_error(block, 58, 2))
   use <- bool.guard(
     when: ending_bits != <<end_marker_byte, newline>>,
     return: Error(archive.InvalidData(message: "ar header marker missing")),
   )
 
+  let record =
+    ParsedRecord(
+      header_name: "",
+      name_extension: 0,
+      gnu_offset: option.None,
+      special: RegularEntry,
+      mtime:,
+      uid:,
+      gid:,
+      mode:,
+      size:,
+    )
   case trimmed_name {
-    "/" | "/SYM64/" ->
-      Ok(ParsedRecord(
-        header_name: trimmed_name,
-        name_extension: 0,
-        gnu_offset: option.None,
-        special: SymbolTable,
-        mtime: mtime,
-        uid: uid,
-        gid: gid,
-        mode: mode,
-        size: size,
-      ))
-    "//" | "ARFILENAMES/" ->
-      Ok(ParsedRecord(
-        header_name: trimmed_name,
-        name_extension: 0,
-        gnu_offset: option.None,
-        special: StringTable,
-        mtime: mtime,
-        uid: uid,
-        gid: gid,
-        mode: mode,
-        size: size,
-      ))
-    _ ->
-      case string.starts_with(trimmed_name, "#1/") {
-        True -> {
-          let len_string = string.drop_start(trimmed_name, 3)
-          case int.parse(len_string) {
-            Ok(len) if len >= 0 && len <= size ->
-              Ok(ParsedRecord(
-                header_name: "",
-                name_extension: len,
-                gnu_offset: option.None,
-                special: RegularEntry,
-                mtime: mtime,
-                uid: uid,
-                gid: gid,
-                mode: mode,
-                size: size,
-              ))
-            _ ->
-              Error(archive.InvalidData(
-                message: "invalid BSD long name length in ar header",
-              ))
-          }
-        }
-        False ->
-          case string.starts_with(trimmed_name, "/") {
-            True -> {
-              let offset_string = string.drop_start(trimmed_name, 1)
-              case int.parse(offset_string) {
-                Ok(offset) ->
-                  Ok(ParsedRecord(
-                    header_name: "",
-                    name_extension: 0,
-                    gnu_offset: option.Some(offset),
-                    special: RegularEntry,
-                    mtime: mtime,
-                    uid: uid,
-                    gid: gid,
-                    mode: mode,
-                    size: size,
-                  ))
-                Error(_) ->
-                  Error(archive.InvalidData(
-                    message: "invalid GNU long name offset in ar header",
-                  ))
-              }
-            }
-            False ->
-              Ok(ParsedRecord(
-                header_name: entry.strip_trailing_slash(trimmed_name),
-                name_extension: 0,
-                gnu_offset: option.None,
-                special: RegularEntry,
-                mtime: mtime,
-                uid: uid,
-                gid: gid,
-                mode: mode,
-                size: size,
-              ))
-          }
+    "/" | "/SYM64/" -> Ok(ParsedRecord(..record, special: SymbolTable))
+    "//" | "ARFILENAMES/" -> Ok(ParsedRecord(..record, special: StringTable))
+    "#1/" <> length ->
+      case int.parse(length) {
+        Ok(length) if length >= 0 && length <= size ->
+          Ok(ParsedRecord(..record, name_extension: length))
+        _ ->
+          Error(archive.InvalidData(
+            message: "invalid BSD long name length in ar header",
+          ))
       }
+    "/" <> offset ->
+      case int.parse(offset) {
+        Ok(offset) ->
+          Ok(ParsedRecord(..record, gnu_offset: option.Some(offset)))
+        Error(_) ->
+          Error(archive.InvalidData(
+            message: "invalid GNU long name offset in ar header",
+          ))
+      }
+    name ->
+      Ok(ParsedRecord(..record, header_name: entry.strip_trailing_slash(name)))
   }
 }
 
@@ -348,15 +307,11 @@ fn encode_entry(
     False -> #(text_field(path, 16), <<>>, body_size)
   }
 
-  use mtime_field <- result.try(checked_decimal_field(
-    value.modified_at,
-    12,
-    "mtime",
-  ))
-  use uid_field <- result.try(checked_decimal_field(value.user_id, 6, "uid"))
-  use gid_field <- result.try(checked_decimal_field(value.group_id, 6, "gid"))
-  use mode_field <- result.try(checked_octal_field(value.mode, 8, "mode"))
-  use size_field <- result.try(checked_decimal_field(total_size, 10, "size"))
+  use mtime_field <- result.try(number_field(value.modified_at, 10, 12, "mtime"))
+  use uid_field <- result.try(number_field(value.user_id, 10, 6, "uid"))
+  use gid_field <- result.try(number_field(value.group_id, 10, 6, "gid"))
+  use mode_field <- result.try(number_field(value.mode, 8, 8, "mode"))
+  use size_field <- result.try(number_field(total_size, 10, 10, "size"))
 
   let header =
     bit_array.concat([
@@ -383,49 +338,25 @@ fn text_field(value: String, width: Int) -> BitArray {
   bytes.pad_end(bytes, width, 0x20)
 }
 
-fn decimal_field(value: Int, width: Int) -> BitArray {
-  let raw = int.to_string(value)
-  let raw_bits = bit_array.from_string(raw)
-  bytes.pad_end(raw_bits, width, 0x20)
-}
-
-fn checked_decimal_field(
+// Writes `value` in `base` 10 or 8, padded with spaces to `width`.
+fn number_field(
   value: Int,
+  base: Int,
   width: Int,
   field: String,
 ) -> Result(BitArray, archive.ArchiveError) {
-  let raw = int.to_string(value)
-  let raw_size = bytes.utf8_size(raw)
-  case value < 0 || raw_size > width {
-    True -> {
-      let max_value = pow_int(10, width) - 1
-      Error(archive.FieldOverflow(
-        field: "ar " <> field,
-        value: value,
-        max: max_value,
-      ))
-    }
-    False -> Ok(decimal_field(value, width))
+  let digits = case base {
+    8 -> int.to_base8(value)
+    _ -> int.to_string(value)
   }
-}
-
-fn checked_octal_field(
-  value: Int,
-  width: Int,
-  field: String,
-) -> Result(BitArray, archive.ArchiveError) {
-  let raw = int.to_base8(value)
-  let raw_size = bytes.utf8_size(raw)
-  case value < 0 || raw_size > width {
-    True -> {
-      let max_value = pow_int(8, width) - 1
+  case value < 0 || bytes.utf8_size(digits) > width {
+    True ->
       Error(archive.FieldOverflow(
         field: "ar " <> field,
         value: value,
-        max: max_value,
+        max: pow_int(base, width) - 1,
       ))
-    }
-    False -> Ok(octal_field(value, width))
+    False -> Ok(text_field(digits, width))
   }
 }
 
@@ -440,44 +371,23 @@ fn pow_int_loop(base: Int, exponent: Int, acc: Int) -> Int {
   }
 }
 
-fn octal_field(value: Int, width: Int) -> BitArray {
-  let raw = int.to_base8(value)
-  let raw_bits = bit_array.from_string(raw)
-  bytes.pad_end(raw_bits, width, 0x20)
-}
-
-fn read_decimal_field(
+// Reads a space-padded number. An empty field is 0.
+fn read_number_field(
   block: BitArray,
   offset: Int,
   width: Int,
+  parse: fn(String) -> Result(Int, Nil),
+  kind: String,
 ) -> Result(Int, archive.ArchiveError) {
   use slice <- result.try(slice_or_error(block, offset, width))
   use raw <- result.try(bytes_to_string(slice))
-  let trimmed = string.trim(raw)
-  case trimmed {
+  case string.trim(raw) {
     "" -> Ok(0)
-    _ ->
-      case int.parse(trimmed) {
+    digits ->
+      case parse(digits) {
         Ok(value) if value >= 0 -> Ok(value)
-        _ -> Error(archive.InvalidData(message: "invalid decimal ar field"))
-      }
-  }
-}
-
-fn read_octal_field(
-  block: BitArray,
-  offset: Int,
-  width: Int,
-) -> Result(Int, archive.ArchiveError) {
-  use slice <- result.try(slice_or_error(block, offset, width))
-  use raw <- result.try(bytes_to_string(slice))
-  let trimmed = string.trim(raw)
-  case trimmed {
-    "" -> Ok(0)
-    _ ->
-      case int.base_parse(trimmed, 8) {
-        Ok(value) if value >= 0 -> Ok(value)
-        _ -> Error(archive.InvalidData(message: "invalid octal ar field"))
+        _ ->
+          Error(archive.InvalidData(message: "invalid " <> kind <> " ar field"))
       }
   }
 }

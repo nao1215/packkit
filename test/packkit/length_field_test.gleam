@@ -56,7 +56,22 @@ pub fn ar_bsd_name_longer_than_member_is_invalid_test() -> Nil {
 }
 
 pub fn ar_negative_bsd_name_length_is_invalid_test() -> Nil {
-  assert is_invalid(read_ar(ar_member("#1/-5", "5", <<"hello">>)))
+  assert read_ar(ar_member("#1/-5", "5", <<"hello">>))
+    == Error(archive.InvalidData(
+      message: "invalid BSD long name length in ar header",
+    ))
+}
+
+pub fn ar_bsd_name_can_take_the_whole_member_test() -> Nil {
+  let assert Ok(decoded) = read_ar(ar_member("#1/4", "4", <<"name">>))
+  let assert [entry] = decoded.entries
+  assert entry.path == "name"
+  assert entry.kind == archive.File(<<>>)
+}
+
+pub fn ar_empty_bsd_name_is_rejected_as_a_path_test() -> Nil {
+  assert read_ar(ar_member("#1/0", "4", <<"body">>))
+    == Error(archive.EntryRejected(path: "", reason: "empty path"))
 }
 
 pub fn ar_negative_gnu_name_offset_is_invalid_test() -> Nil {
@@ -262,4 +277,24 @@ pub fn deflate_long_zero_run_past_the_declared_lengths_is_invalid_test() -> Nil 
   |> should.equal(
     Error(codec.InvalidData(message: "long zero-run exceeds declared total")),
   )
+}
+
+pub fn bzip2_selector_past_the_tables_is_invalid_test() -> Nil {
+  // One used byte, 2 tables, 1 selector, and a selector that asks for the
+  // third table.
+  let stream = <<
+    "BZh9":utf8,
+    0x314159265359:size(48),
+    0:size(32),
+    0:size(1),
+    0:size(24),
+    0x8000:size(16),
+    0x8000:size(16),
+    2:size(3),
+    1:size(15),
+    0b110:size(3),
+    0:size(58),
+  >>
+  assert packkit.decompress(stream, with: codec.Bzip2)
+    == Error(codec.InvalidData(message: "bzip2 selector out of range"))
 }

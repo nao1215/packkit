@@ -1,8 +1,11 @@
 import gleam/bit_array
 import gleam/int
+import gleam/list
 import gleeunit/should
 import packkit
 import packkit/codec
+import packkit/fixture
+import packkit/internal/bytes
 import packkit/internal/lz4
 import packkit/internal/xxh32
 
@@ -169,4 +172,21 @@ pub fn legacy_frame_decode_two_blocks_test() -> Nil {
   let assert Ok(plain) = packkit.decompress(fixture, with: codec.Lz4)
   plain
   |> should.equal(<<"abcxyz":utf8>>)
+}
+
+/// The token holds lengths up to 14 on its own and needs an extension byte
+/// from 15, for literals and, after subtracting 4, for matches.
+pub fn lengths_around_the_extension_byte_round_trip_test() -> Nil {
+  list.each([13, 14, 15, 16], fn(literals) {
+    list.each([17, 18, 19, 20], fn(match) {
+      let payload = <<
+        fixture.no_matches(alphabet: 13, count: literals):bits,
+        // One literal and a match, then a tail no match may cover.
+        bytes.repeat(0xFF, match + 1):bits,
+        "0123456789abcdef":utf8,
+      >>
+      let assert Ok(encoded) = packkit.compress(payload, with: codec.Lz4)
+      assert packkit.decompress(encoded, with: codec.Lz4) == Ok(payload)
+    })
+  })
 }

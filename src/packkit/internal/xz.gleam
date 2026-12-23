@@ -31,7 +31,7 @@ pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
   let block_check = <<checksum.crc32(bytes):size(32)-little>>
   let block_body = bit_array.concat([block_header, lzma2_payload])
   let block_padding =
-    pad_zero_bytes(padding_to_align(bit_array.byte_size(block_body), 4))
+    bytes.repeat(0, bytes.padding(bit_array.byte_size(block_body), 4))
   let block_full = bit_array.concat([block_body, block_padding, block_check])
   let unpadded =
     bit_array.byte_size(block_header)
@@ -61,21 +61,21 @@ fn encode_block_header(
   // = `compressed_size` (the LZMA2 byte stream we just emitted).
   // Filter: LZMA2 (id 0x21) with a 1-byte properties value of 0x16
   // (matches what `xz -c` emits).
-  let comp_vi = encode_varint(compressed_size)
+  let comp_vi = bytes.varint(compressed_size)
   let pre_pad =
     bit_array.concat([
       <<0xC0>>,
       comp_vi,
-      encode_varint(uncompressed_size),
+      bytes.varint(uncompressed_size),
       <<0x21, 0x01, 0x16>>,
     ])
   let body_len_no_size_byte = bit_array.byte_size(pre_pad) + 1
   // header_size_minus_crc is body_len + 1 for the size byte itself.
   // Total header size must be a multiple of 4.
   let total_no_pad = body_len_no_size_byte + 4
-  let total_size = round_up_to_4(total_no_pad)
+  let total_size = total_no_pad + bytes.padding(total_no_pad, 4)
   let header_size_byte = total_size / 4 - 1
-  let padding = pad_zero_bytes(total_size - total_no_pad)
+  let padding = bytes.repeat(0, total_size - total_no_pad)
   let body_with_size =
     bit_array.concat([<<header_size_byte>>, pre_pad, padding])
   let crc = checksum.crc32(body_with_size)
@@ -109,10 +109,7 @@ fn emit_lzma_chunks(
   case remaining_size {
     0 -> bit_array.concat([acc, <<0x00>>])
     n -> {
-      let chunk_size = case n > lzma2_lzma_chunk_max {
-        True -> lzma2_lzma_chunk_max
-        False -> n
-      }
+      let chunk_size = int.min(n, lzma2_lzma_chunk_max)
       let #(payload, rest) = bytes.split_at(remaining, chunk_size)
       let compressed = lzma.encode_with_lz77(bytes: payload, props: props)
       let csize = bit_array.byte_size(compressed)
@@ -151,13 +148,13 @@ fn encode_index(unpadded_size: Int, uncompressed_size: Int) -> BitArray {
   let body =
     bit_array.concat([
       <<0x00, 0x01>>,
-      encode_varint(unpadded_size),
-      encode_varint(uncompressed_size),
+      bytes.varint(unpadded_size),
+      bytes.varint(uncompressed_size),
     ])
   let body_with_padding =
     bit_array.concat([
       body,
-      pad_zero_bytes(padding_to_align(bit_array.byte_size(body), 4)),
+      bytes.repeat(0, bytes.padding(bit_array.byte_size(body), 4)),
     ])
   let crc = checksum.crc32(body_with_padding)
   bit_array.concat([body_with_padding, <<crc:size(32)-little>>])
@@ -172,33 +169,6 @@ fn encode_stream_footer(index_size: Int) -> BitArray {
     flags,
     <<0x59, 0x5A>>,
   ])
-}
-
-fn encode_varint(value: Int) -> BitArray {
-  case value < 0x80 {
-    True -> <<value>>
-    False -> {
-      let byte = int.bitwise_or(int.bitwise_and(value, 0x7F), 0x80)
-      bit_array.concat([
-        <<byte>>,
-        encode_varint(int.bitwise_shift_right(value, 7)),
-      ])
-    }
-  }
-}
-
-fn pad_zero_bytes(count: Int) -> BitArray {
-  case count {
-    0 -> <<>>
-    _ -> bit_array.concat([<<0>>, pad_zero_bytes(count - 1)])
-  }
-}
-
-fn round_up_to_4(value: Int) -> Int {
-  case value % 4 {
-    0 -> value
-    n -> value + 4 - n
-  }
 }
 
 /// Decode an xz stream using explicit limits.
@@ -367,7 +337,7 @@ fn decode_block(
         Error(_) ->
           Error(codec.InvalidData(message: "truncated xz block header"))
         Ok(header_chunk) -> {
-          use #(_flags, comp_size, uncomp_size, filters, _padding) <- result.try(
+          use #(comp_size, uncomp_size, filters) <- result.try(
             parse_block_header(header_chunk, header_size),
           )
           // Multi-filter chains are supported when:
@@ -391,9 +361,9 @@ fn decode_block(
           let payload_offset = header_size
           use payload <- result.try(case comp_size {
             CompressedKnown(v) ->
-              slice_required(bytes, payload_offset, v, "xz block data")
+              bytes.require_slice(bytes, payload_offset, v, "xz block data")
             CompressedUnknown ->
-              split_required(bytes, payload_offset, "xz block data")
+              bytes.require_split(bytes, payload_offset, "xz block data")
               |> result.map(fn(parts) { parts.1 })
           })
           use #(lzma_out, lzma2_consumed) <- result.try(decode_lzma2(
@@ -429,7 +399,7 @@ fn decode_block(
           )
           // Block padding aligns to 4 bytes.
           let used = payload_offset + payload_size
-          let pad = padding_to_align(used, 4)
+          let pad = bytes.padding(used, 4)
           let after_padding = payload_offset + payload_size + pad
           use <- bool.guard(
             when: pad > 0
@@ -439,7 +409,7 @@ fn decode_block(
             )),
           )
           let check_size = check_size_for(check_type)
-          use check_bytes <- result.try(slice_required(
+          use check_bytes <- result.try(bytes.require_slice(
             bytes,
             after_padding,
             check_size,
@@ -448,7 +418,7 @@ fn decode_block(
           use _ <- result.try(verify_block_check(plain, check_type, check_bytes))
           let total_block = after_padding + check_size
           let unpadded = header_size + payload_size + check_size
-          use #(_, rest) <- result.try(split_required(
+          use #(_, rest) <- result.try(bytes.require_split(
             bytes,
             total_block,
             "xz block check",
@@ -475,7 +445,7 @@ fn parse_block_header(
   header: BitArray,
   size: Int,
 ) -> Result(
-  #(Int, SizeField, UncompressedField, List(#(Int, Int)), BitArray),
+  #(SizeField, UncompressedField, List(#(Int, Int))),
   codec.CodecError,
 ) {
   // header[0] is size byte, header[size-4..size-1] is CRC32 over header[0..size-5]
@@ -484,13 +454,13 @@ fn parse_block_header(
     return: Error(codec.InvalidData(message: "xz block header too small")),
   )
   let crc_offset = size - 4
-  use header_no_crc <- result.try(slice_required(
+  use header_no_crc <- result.try(bytes.require_slice(
     header,
     0,
     crc_offset,
     "xz block header pre-CRC",
   ))
-  use crc_bytes <- result.try(slice_required(
+  use crc_bytes <- result.try(bytes.require_slice(
     header,
     crc_offset,
     4,
@@ -529,8 +499,8 @@ fn parse_block_header(
         }
         False -> Ok(#(UncompressedUnknown, rest))
       })
-      use #(filters, rest) <- result.try(parse_filters(rest, filter_count, []))
-      Ok(#(flags, comp_size, uncomp_size, filters, rest))
+      use filters <- result.map(parse_filters(rest, filter_count, []))
+      #(comp_size, uncomp_size, filters)
     }
     _ -> Error(codec.InvalidData(message: "xz block header missing flags"))
   }
@@ -540,13 +510,13 @@ fn parse_filters(
   bytes: BitArray,
   remaining: Int,
   acc: List(#(Int, Int)),
-) -> Result(#(List(#(Int, Int)), BitArray), codec.CodecError) {
+) -> Result(List(#(Int, Int)), codec.CodecError) {
   case remaining {
-    0 -> Ok(#(list.reverse(acc), bytes))
+    0 -> Ok(list.reverse(acc))
     _ -> {
       use #(filter_id, bytes) <- result.try(read_varint(bytes))
       use #(props_size, bytes) <- result.try(read_varint(bytes))
-      use #(props_bytes, rest) <- result.try(split_required(
+      use #(props_bytes, rest) <- result.try(bytes.require_split(
         bytes,
         props_size,
         "xz filter properties",
@@ -713,7 +683,7 @@ fn decode_lzma2_loop(
         <<_control, size_high, size_low, rest:bytes>> -> {
           let size =
             int.bitwise_or(int.bitwise_shift_left(size_high, 8), size_low) + 1
-          use #(data, next) <- result.try(split_required(
+          use #(data, next) <- result.try(bytes.require_split(
             rest,
             size,
             "lzma2 uncompressed chunk",
@@ -773,7 +743,7 @@ fn decode_lzma2_lzma_chunk(
                 use parsed_props <- result.try(lzma.properties_of_byte(
                   props_byte,
                 ))
-                use #(lzma_data, after) <- result.try(split_required(
+                use #(lzma_data, after) <- result.try(bytes.require_split(
                   rest_after_props,
                   csize,
                   "lzma2 LZMA data",
@@ -786,7 +756,7 @@ fn decode_lzma2_lzma_chunk(
                 ))
             }
           False -> {
-            use #(lzma_data, after) <- result.try(split_required(
+            use #(lzma_data, after) <- result.try(bytes.require_split(
               rest,
               csize,
               "lzma2 LZMA data",
@@ -905,21 +875,30 @@ fn finalize_stream(
     )),
   )
   let bytes_after_indicator = varint_size(num_records) + records_size(records)
-  let pad = padding_to_align(1 + bytes_after_indicator, 4)
+  let pad = bytes.padding(1 + bytes_after_indicator, 4)
   use <- bool.guard(
     when: pad > 0 && !slice_is_zero(rest, 0, pad),
     return: Error(codec.InvalidData(
       message: "xz index padding has non-zero bytes",
     )),
   )
-  use crc_bytes <- result.try(slice_required(rest, pad, 4, "xz index CRC32"))
+  use crc_bytes <- result.try(bytes.require_slice(
+    rest,
+    pad,
+    4,
+    "xz index CRC32",
+  ))
   let crc_input = prepend_indicator_for_crc(bytes, bytes_after_indicator + pad)
   let expected_crc = checksum.crc32(crc_input)
   use <- bool.guard(
     when: expected_crc != bit_array_to_u32_le(crc_bytes),
     return: Error(codec.InvalidData(message: "xz index CRC mismatch")),
   )
-  use #(_, after_index) <- result.try(split_required(rest, pad + 4, "xz index"))
+  use #(_, after_index) <- result.try(bytes.require_split(
+    rest,
+    pad + 4,
+    "xz index",
+  ))
   // The stream footer is always exactly 12 bytes, so the first 12
   // bytes of `after_index` are the footer and everything after that
   // is either inter-stream padding or the next stream.
@@ -1059,36 +1038,9 @@ fn varint_size(value: Int) -> Int {
   }
 }
 
-fn slice_required(
-  source: BitArray,
-  offset: Int,
-  length: Int,
-  label: String,
-) -> Result(BitArray, codec.CodecError) {
-  bytes.slice(source, offset, length)
-  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
-}
-
-fn split_required(
-  source: BitArray,
-  count: Int,
-  label: String,
-) -> Result(#(BitArray, BitArray), codec.CodecError) {
-  bytes.split(source, count)
-  |> result.replace_error(codec.InvalidData(message: "truncated " <> label))
-}
-
 fn slice_is_zero(bytes: BitArray, offset: Int, length: Int) -> Bool {
   case bit_array.slice(bytes, offset, length) {
     Ok(chunk) -> bytes.all_zero(chunk)
     Error(_) -> True
-  }
-}
-
-fn padding_to_align(used: Int, alignment: Int) -> Int {
-  let leftover = used % alignment
-  case leftover {
-    0 -> 0
-    _ -> alignment - leftover
   }
 }

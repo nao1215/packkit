@@ -258,3 +258,22 @@ pub fn decode_keeps_mode_wider_than_16_bits_test() -> Nil {
   decoded.entries
   |> should.equal([wide])
 }
+
+pub fn encoder_reports_the_largest_value_of_a_field_test() -> Nil {
+  let write = fn(entry) {
+    packkit.write(fixture.new(archive.Ar) |> fixture.add(entry:))
+  }
+  let file = fixture.file(path: "a.o", body: <<>>)
+  assert write(fixture.with_owner(file, user_id: 1_000_000, group_id: 0))
+    == Error(archive.FieldOverflow(
+      field: "ar uid",
+      value: 1_000_000,
+      max: 999_999,
+    ))
+  assert write(fixture.with_mode(file, mode: 0o100000000))
+    == Error(archive.FieldOverflow(
+      field: "ar mode",
+      value: 0o100000000,
+      max: 0o77777777,
+    ))
+}

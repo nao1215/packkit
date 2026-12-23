@@ -95,7 +95,8 @@ fn decode_loop_with_pending(
     verify_double_zero_terminator(bytes, acc)
   })
   use header <- result.try(parse_header(header_bits))
-  let total_advance = block_size + round_up_to_block(header.size)
+  let total_advance =
+    block_size + header.size + bytes.padding(header.size, block_size)
   case bytes {
     <<_:bytes-size(total_advance), rest:bytes>> ->
       dispatch_typeflag(bytes, rest, acc, count, limits, pending, header)
@@ -595,7 +596,7 @@ fn search_prefix_split(
   case split_at >= total {
     True -> best
     False -> {
-      let #(left, right) = take_split(segments, split_at)
+      let #(left, right) = list.split(segments, split_at)
       let prefix = string.join(left, "/")
       let rest = string.join(right, "/")
       let fits =
@@ -608,25 +609,6 @@ fn search_prefix_split(
       }
       search_prefix_split(segments, total, split_at + 1, next_best)
     }
-  }
-}
-
-fn take_split(
-  segments: List(String),
-  split_at: Int,
-) -> #(List(String), List(String)) {
-  take_split_loop(segments, split_at, [])
-}
-
-fn take_split_loop(
-  segments: List(String),
-  remaining: Int,
-  acc: List(String),
-) -> #(List(String), List(String)) {
-  case remaining, segments {
-    0, _ -> #(list.reverse(acc), segments)
-    _, [] -> #(list.reverse(acc), [])
-    _, [head, ..tail] -> take_split_loop(tail, remaining - 1, [head, ..acc])
   }
 }
 
@@ -660,7 +642,7 @@ fn checked_octal_field(
   field: String,
 ) -> Result(BitArray, archive.ArchiveError) {
   let digit_width = width - 1
-  let max_value = pow_int(8, digit_width) - 1
+  let max_value = int.bitwise_shift_left(1, 3 * digit_width) - 1
   case value < 0 || value > max_value {
     True ->
       Error(archive.FieldOverflow(
@@ -669,17 +651,6 @@ fn checked_octal_field(
         max: max_value,
       ))
     False -> Ok(octal_field(value, width))
-  }
-}
-
-fn pow_int(base: Int, exponent: Int) -> Int {
-  pow_int_loop(base, exponent, 1)
-}
-
-fn pow_int_loop(base: Int, exponent: Int, acc: Int) -> Int {
-  case exponent {
-    0 -> acc
-    _ -> pow_int_loop(base, exponent - 1, acc * base)
   }
 }
 
@@ -726,17 +697,8 @@ fn end_marker() -> BitArray {
 }
 
 fn pad_to_block(body: BitArray) -> BitArray {
-  let size = bit_array.byte_size(body)
-  let padded_size = round_up_to_block(size)
-  let padding = padded_size - size
+  let padding = bytes.padding(bit_array.byte_size(body), block_size)
   bit_array.concat([body, bytes.repeat(0, padding)])
-}
-
-fn round_up_to_block(size: Int) -> Int {
-  case size % block_size {
-    0 -> size
-    rem -> size + { block_size - rem }
-  }
 }
 
 fn to_octal_digits(value: Int, digit_width: Int) -> BitArray {
@@ -845,16 +807,12 @@ fn verify_double_zero_terminator(
   bytes: BitArray,
   acc: List(archive.Entry),
 ) -> Result(List(archive.Entry), archive.ArchiveError) {
-  case bit_array.slice(bytes, block_size, block_size) {
-    Ok(second) ->
-      case bytes.all_zero(second) {
-        True -> Ok(acc)
-        False ->
-          Error(archive.InvalidData(
-            message: "tar stream ended after a single zero block",
-          ))
-      }
-    Error(_) ->
+  case
+    bit_array.slice(bytes, block_size, block_size)
+    |> result.map(bytes.all_zero)
+  {
+    Ok(True) -> Ok(acc)
+    Ok(False) | Error(Nil) ->
       Error(archive.InvalidData(
         message: "tar stream ended after a single zero block",
       ))

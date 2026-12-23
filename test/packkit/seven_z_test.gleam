@@ -1,4 +1,5 @@
 import gleam/bit_array
+import gleam/int
 import gleam/list
 import gleam/option
 import gleam/result
@@ -1110,4 +1111,32 @@ pub fn huge_file_count_is_a_member_limit_error_test() -> Nil {
     Error(archive.LimitExceeded(limit: "max_members", actual: _)) -> True
     _ -> False
   }
+}
+
+/// The sizes at which the 7z number encoding takes one more byte.
+pub fn sizes_around_the_number_lengths_round_trip_test() -> Nil {
+  list.each([0x7F, 0x80, 0x3FFF, 0x4000, 0x1F_FFFF, 0x20_0000], fn(size) {
+    let body = <<0:size({ size * 8 })>>
+    let original = fixture.new(archive.SevenZ) |> fixture.add_file("a", body)
+    let assert Ok(encoded) =
+      seven_z.encode(
+        original,
+        method: seven_z.Copy,
+        encryption: seven_z.Unencrypted,
+      )
+    assert packkit.read(encoded, format: archive.SevenZ) == Ok(original)
+  })
+}
+
+pub fn entries_with_and_without_a_modification_time_round_trip_test() -> Nil {
+  let entries =
+    list.repeat(Nil, times: 9)
+    |> list.index_map(fn(_, index) {
+      fixture.file(path: "f" <> int.to_string(index), body: <<index>>)
+      |> fixture.with_modified_at(unix_seconds: index % 2 * 1_700_000_000)
+    })
+  let original =
+    archive.Archive(format: archive.SevenZ, entries:, comment: option.None)
+  let assert Ok(encoded) = packkit.write(original)
+  assert packkit.read(encoded, format: archive.SevenZ) == Ok(original)
 }

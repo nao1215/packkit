@@ -146,10 +146,7 @@ fn encode_blocks(remaining: BitArray, acc: List(BitArray)) -> BitArray {
   case total {
     0 -> bit_array.concat(list.reverse(acc))
     _ -> {
-      let chunk_size = case total > default_block_max {
-        True -> default_block_max
-        False -> total
-      }
+      let chunk_size = int.min(total, default_block_max)
       let #(chunk, after) = bytes.split_at(remaining, chunk_size)
       // Try real LZ77 compression first; fall back to an uncompressed
       // block when the result doesn't shrink (or matches the input
@@ -196,7 +193,7 @@ const lz4_safety_margin: Int = 12
 
 fn compress_block(bytes: BitArray, size: Int) -> BitArray {
   case size <= lz4_safety_margin {
-    True -> emit_literal_only_block(bytes, 0, size)
+    True -> emit_literal_only_chunk(lz77.table(bytes), 0, size)
     False -> {
       let table = lz77.table(bytes)
       compress_loop(table, size, 0, 0, dict.new(), [])
@@ -320,32 +317,25 @@ fn emit_sequence(
   distance: Int,
   match_len: Int,
 ) -> BitArray {
-  let ml_stored = match_len - lz4_min_match
-  let lit_high = case lit_len >= 15 {
-    True -> 15
-    False -> lit_len
-  }
-  let ml_high = case ml_stored >= 15 {
-    True -> 15
-    False -> ml_stored
-  }
+  let #(lit_high, lit_ext) = length_field(lit_len)
+  let #(ml_high, ml_ext) = length_field(match_len - lz4_min_match)
   let token = int.bitwise_or(int.bitwise_shift_left(lit_high, 4), ml_high)
-  let lit_ext = case lit_len >= 15 {
-    True -> encode_length_extension(lit_len - 15)
-    False -> <<>>
-  }
   let literals = lz77.table_slice(table, lit_start, lit_len)
-  let offset = <<distance:size(16)-little>>
-  let ml_ext = case ml_stored >= 15 {
-    True -> encode_length_extension(ml_stored - 15)
-    False -> <<>>
-  }
-  bit_array.concat([<<token>>, lit_ext, literals, offset, ml_ext])
+  bit_array.concat([
+    <<token>>,
+    lit_ext,
+    literals,
+    <<distance:size(16)-little>>,
+    ml_ext,
+  ])
 }
 
-fn emit_literal_only_block(bytes: BitArray, start: Int, size: Int) -> BitArray {
-  let table = lz77.table(bytes)
-  emit_literal_only_chunk(table, start, size)
+// Splits a length into the 4 bits the token holds and the extension bytes.
+fn length_field(length: Int) -> #(Int, BitArray) {
+  case length >= 15 {
+    True -> #(15, encode_length_extension(length - 15))
+    False -> #(length, <<>>)
+  }
 }
 
 fn emit_literal_only_chunk(
@@ -353,17 +343,13 @@ fn emit_literal_only_chunk(
   start: Int,
   lit_len: Int,
 ) -> BitArray {
-  let lit_high = case lit_len >= 15 {
-    True -> 15
-    False -> lit_len
-  }
-  let token = int.bitwise_shift_left(lit_high, 4)
-  let lit_ext = case lit_len >= 15 {
-    True -> encode_length_extension(lit_len - 15)
-    False -> <<>>
-  }
+  let #(lit_high, lit_ext) = length_field(lit_len)
   let literals = lz77.table_slice(table, start, lit_len)
-  bit_array.concat([<<token>>, lit_ext, literals])
+  bit_array.concat([
+    <<int.bitwise_shift_left(lit_high, 4)>>,
+    lit_ext,
+    literals,
+  ])
 }
 
 fn encode_length_extension(n: Int) -> BitArray {
@@ -415,7 +401,7 @@ fn decode_legacy_blocks_step(
       // decoding cleanly rather than allocating a huge slice.
       Ok(LegacyBlocksDone(output))
     <<block_size:size(32)-little, block:bytes-size(block_size), after:bytes>> -> {
-      use new_output <- result.try(decode_block(block, output, limits))
+      use new_output <- result.try(decode_block_loop(block, output, limits))
       Ok(LegacyBlocksContinue(after, new_output))
     }
     <<_:size(32), _:bytes>> ->
@@ -516,7 +502,7 @@ fn decode_blocks_step(
 
       use new_output <- result.try(case uncompressed {
         True -> bytes.append_with_limit(output, block, limits)
-        False -> decode_block(block, output, limits)
+        False -> decode_block_loop(block, output, limits)
       })
 
       Ok(BlocksContinue(after_block, new_output))
@@ -540,17 +526,6 @@ fn finalize(
       }
     True, _ ->
       Error(codec.InvalidData(message: "lz4: content checksum missing"))
-  }
-}
-
-fn decode_block(
-  block: BitArray,
-  output: BitArray,
-  limits: limit.Limits,
-) -> Result(BitArray, codec.CodecError) {
-  case bit_array.byte_size(block) {
-    0 -> Ok(output)
-    _ -> decode_block_loop(block, output, limits)
   }
 }
 

@@ -328,34 +328,12 @@ fn encode_entries(
   ))
   let pack_size = bit_array.byte_size(packed)
 
-  // -- PackInfo ----------------------------------------------------
-  let pack_info_body =
-    bit_array.concat([
-      write_varint(0),
-      write_varint(1),
-      <<nid_size>>,
-      write_varint(pack_size),
-      <<nid_end>>,
-    ])
-  let pack_info = <<nid_pack_info, pack_info_body:bits>>
-
-  // -- CodersInfo / UnPackInfo -------------------------------------
-  let folder_def =
-    bit_array.concat([
-      // num_folders = 1, external = inline.
-      write_varint(1),
-      <<0x00>>,
+  let pack_info = encode_pack_info(0, pack_size)
+  let unpack_info =
+    encode_unpack_info(
       folder_inner.folder_coders_block,
-    ])
-  let unpack_info_body =
-    bit_array.concat([
-      <<nid_folder>>,
-      folder_def,
-      <<nid_coders_unpack_size>>,
       folder_inner.coders_unpack_sizes_block,
-      <<nid_end>>,
-    ])
-  let unpack_info = <<nid_unpack_info, unpack_info_body:bits>>
+    )
 
   // -- SubStreamsInfo (only when more than one file) ---------------
   let sub_streams_info = case entries {
@@ -491,37 +469,41 @@ fn build_encoded_next_header_for_aes(
   aes_coder_def aes_coder_def: BitArray,
   plain_header_size plain_header_size: Int,
 ) -> BitArray {
-  let pack_info =
-    bit_array.concat([
-      <<nid_pack_info>>,
-      write_varint(pack_pos),
-      write_varint(1),
-      <<nid_size>>,
-      write_varint(pack_size),
-      <<nid_end>>,
-    ])
-  let folder_def =
-    bit_array.concat([
-      write_varint(1),
-      // external = inline
-      <<0x00>>,
-      // num_coders = 1 (just AES)
-      write_varint(1),
-      aes_coder_def,
-    ])
-  let unpack_info =
-    bit_array.concat([
-      <<nid_unpack_info>>,
-      <<nid_folder>>,
-      folder_def,
-      <<nid_coders_unpack_size>>,
-      write_varint(plain_header_size),
-      <<nid_end>>,
-    ])
   bit_array.concat([
     <<nid_encoded_header>>,
-    pack_info,
-    unpack_info,
+    encode_pack_info(pack_pos, pack_size),
+    // One coder: just AES.
+    encode_unpack_info(
+      <<write_varint(1):bits, aes_coder_def:bits>>,
+      write_varint(plain_header_size),
+    ),
+    <<nid_end>>,
+  ])
+}
+
+// PackInfo with one packed stream.
+fn encode_pack_info(pack_pos: Int, pack_size: Int) -> BitArray {
+  bit_array.concat([
+    <<nid_pack_info>>,
+    write_varint(pack_pos),
+    write_varint(1),
+    <<nid_size>>,
+    write_varint(pack_size),
+    <<nid_end>>,
+  ])
+}
+
+// UnPackInfo with one folder.  `coders` is its coder and bind-pair block,
+// `unpack_sizes` one varint per coder.
+fn encode_unpack_info(coders: BitArray, unpack_sizes: BitArray) -> BitArray {
+  bit_array.concat([
+    <<nid_unpack_info, nid_folder>>,
+    write_varint(1),
+    // external = inline
+    <<0x00>>,
+    coders,
+    <<nid_coders_unpack_size>>,
+    unpack_sizes,
     <<nid_end>>,
   ])
 }
@@ -775,12 +757,12 @@ fn build_sub_streams_info(unpack_sizes: List(Int)) -> BitArray {
   // 7z encodes the first N-1 substream sizes explicitly; the final
   // size is implied (folder_total - sum_of_explicit).  Skip the last
   // entry when emitting.
-  let explicit_sizes = drop_last(unpack_sizes, [])
+  let num_files = list.length(unpack_sizes)
+  let explicit_sizes = list.take(unpack_sizes, num_files - 1)
   let size_block =
     list.fold(explicit_sizes, <<>>, fn(acc, n) {
       bit_array.concat([acc, write_varint(n)])
     })
-  let num_files = list.length(unpack_sizes)
   bit_array.concat([
     <<nid_sub_streams_info>>,
     // kNumUnPackStream
@@ -790,14 +772,6 @@ fn build_sub_streams_info(unpack_sizes: List(Int)) -> BitArray {
     size_block,
     <<nid_end>>,
   ])
-}
-
-fn drop_last(values: List(a), acc: List(a)) -> List(a) {
-  case values {
-    [] -> list.reverse(acc)
-    [_] -> list.reverse(acc)
-    [head, ..rest] -> drop_last(rest, [head, ..acc])
-  }
 }
 
 // Build a serialised FilesInfo Mtime block (NID 0x14) for the given
@@ -895,10 +869,15 @@ fn encode_names_block(names: List(String)) -> BitArray {
   // External-flag byte (0 = inline) followed by NUL-terminated
   // UTF-16 LE strings, one per file.
   list.fold(names, <<0x00>>, fn(acc, name) {
-    string.to_utf_codepoints(name)
-    |> list.fold(acc, encode_utf16_le_codepoint)
-    |> fn(bytes) { <<bytes:bits, 0:size(16)>> }
+    <<append_utf16_le(acc, name):bits, 0:size(16)>>
   })
+}
+
+// Appends `text` as UTF-16 LE, the encoding of file names and of the
+// password the AES key is derived from.
+fn append_utf16_le(acc: BitArray, text: String) -> BitArray {
+  string.to_utf_codepoints(text)
+  |> list.fold(acc, encode_utf16_le_codepoint)
 }
 
 fn encode_utf16_le_codepoint(acc: BitArray, cp: UtfCodepoint) -> BitArray {
@@ -920,38 +899,15 @@ fn encode_utf16_le_codepoint(acc: BitArray, cp: UtfCodepoint) -> BitArray {
 /// value little-endian.  Cap is 2^35 - 1 which comfortably covers
 /// every size field the encoder will produce in practice.
 fn write_varint(value: Int) -> BitArray {
-  let #(num_bytes, header_top) = case value {
-    n if n < 0x80 -> #(1, 0x00)
-    n if n < 0x4000 -> #(2, 0x80)
-    n if n < 0x200000 -> #(3, 0xC0)
-    n if n < 0x10000000 -> #(4, 0xE0)
-    _ -> #(5, 0xF0)
+  let #(trailers, header_top) = case value {
+    n if n < 0x80 -> #(0, 0x00)
+    n if n < 0x4000 -> #(1, 0x80)
+    n if n < 0x200000 -> #(2, 0xC0)
+    n if n < 0x10000000 -> #(3, 0xE0)
+    _ -> #(4, 0xF0)
   }
-  let trailers = num_bytes - 1
-  let divisor = int_pow(256, trailers)
-  let high_value = value / divisor
-  let low_value = value - high_value * divisor
-  let first_byte = int.bitwise_or(header_top, high_value)
-  let trailer_bytes = encode_le_bytes(low_value, trailers, <<>>)
-  <<first_byte, trailer_bytes:bits>>
-}
-
-fn encode_le_bytes(value: Int, count: Int, acc: BitArray) -> BitArray {
-  case count {
-    0 -> acc
-    _ -> {
-      let byte = value - { value / 256 } * 256
-      let shifted = value / 256
-      encode_le_bytes(shifted, count - 1, <<acc:bits, byte>>)
-    }
-  }
-}
-
-fn int_pow(base: Int, exp: Int) -> Int {
-  case exp {
-    0 -> 1
-    _ -> base * int_pow(base, exp - 1)
-  }
+  let high_value = int.bitwise_shift_right(value, 8 * trailers)
+  bytes.append_low(<<int.bitwise_or(header_top, high_value)>>, value, trailers)
 }
 
 @internal
@@ -984,9 +940,7 @@ fn decode_internal(
 ) -> Result(archive.Archive, archive.ArchiveError) {
   use _ <- result.try(entry.check_input(bytes, limits))
 
-  use #(next_offset, next_size, _crc) <- result.try(parse_signature_header(
-    bytes,
-  ))
+  use #(next_offset, next_size) <- result.try(parse_signature_header(bytes))
   use packed_streams <- result.try(slice_required(
     bytes,
     signature_size,
@@ -1064,8 +1018,10 @@ fn decode_encoded_header(
         password,
         limits,
         0,
+        folders_misaligned,
         [],
       )
+      |> result.map(bit_array.concat)
     }
   }
 }
@@ -1074,7 +1030,7 @@ fn decode_encoded_header(
 
 fn parse_signature_header(
   bytes: BitArray,
-) -> Result(#(Int, Int, Int), archive.ArchiveError) {
+) -> Result(#(Int, Int), archive.ArchiveError) {
   case bytes {
     <<
       0x37,
@@ -1090,7 +1046,7 @@ fn parse_signature_header(
       next_offset_hi:little-unsigned-size(32),
       next_size_lo:little-unsigned-size(32),
       next_size_hi:little-unsigned-size(32),
-      next_crc:little-unsigned-size(32),
+      _next_crc:bytes-size(4),
       _:bytes,
     >> -> {
       // The 7z spec records `next_header_offset` and `next_header_size`
@@ -1104,7 +1060,7 @@ fn parse_signature_header(
       let next_size =
         int.bitwise_shift_left(next_size_hi, 32)
         |> int.bitwise_or(next_size_lo)
-      Ok(#(next_offset, next_size, next_crc))
+      Ok(#(next_offset, next_size))
     }
     _ -> Error(archive.InvalidData(message: "invalid 7z signature header"))
   }
@@ -1198,7 +1154,12 @@ fn parse_header(
         HeaderParser(
           additional_streams: [],
           streams: HeaderStreamsNone,
-          files: HeaderFilesNone,
+          files: HeaderFiles(
+            names: [],
+            empty_streams: [],
+            empty_files: [],
+            mtimes_unix: [],
+          ),
         )
       use parser <- result.try(parse_header_body(
         rest,
@@ -1241,8 +1202,7 @@ type HeaderStreams {
 }
 
 type HeaderFiles {
-  HeaderFilesNone
-  HeaderFilesParsed(
+  HeaderFiles(
     names: List(String),
     empty_streams: List(Bool),
     empty_files: List(Bool),
@@ -1328,38 +1288,29 @@ fn parse_header_body(
 fn finalize_parsed_header(
   parser: HeaderParser,
 ) -> Result(ParsedHeader, archive.ArchiveError) {
-  case parser.streams, parser.files {
-    HeaderStreamsParsed(pack_pos, pack_sizes, folders, folder_unpack_sizes, sub),
-      HeaderFilesParsed(names, empty_streams, empty_files, mtimes_unix)
-    ->
+  case parser.streams {
+    HeaderStreamsParsed(
+      pack_pos:,
+      pack_sizes:,
+      folders:,
+      folder_unpack_sizes:,
+      substream_sizes:,
+    ) -> {
+      let HeaderFiles(names:, empty_streams:, empty_files:, mtimes_unix:) =
+        parser.files
       Ok(ParsedHeader(
-        pack_pos: pack_pos,
-        pack_sizes: pack_sizes,
-        folders: folders,
-        folder_unpack_sizes: folder_unpack_sizes,
-        substream_sizes: sub,
+        pack_pos:,
+        pack_sizes:,
+        folders:,
+        folder_unpack_sizes:,
+        substream_sizes:,
         file_names: names,
-        empty_streams: empty_streams,
-        empty_files: empty_files,
-        mtimes_unix: mtimes_unix,
+        empty_streams:,
+        empty_files:,
+        mtimes_unix:,
       ))
-    HeaderStreamsParsed(pack_pos, pack_sizes, folders, folder_unpack_sizes, sub),
-      HeaderFilesNone
-    ->
-      Ok(
-        ParsedHeader(
-          pack_pos: pack_pos,
-          pack_sizes: pack_sizes,
-          folders: folders,
-          folder_unpack_sizes: folder_unpack_sizes,
-          substream_sizes: sub,
-          file_names: [],
-          empty_streams: [],
-          empty_files: [],
-          mtimes_unix: [],
-        ),
-      )
-    _, _ ->
+    }
+    HeaderStreamsNone ->
       Error(archive.InvalidData(message: "7z header missing MainStreamsInfo"))
   }
 }
@@ -1377,8 +1328,6 @@ fn parse_main_streams_info(
       folders: [],
       folder_unpack_sizes: [],
       substream_sizes: [],
-      have_pack: False,
-      have_unpack: False,
     )
   parse_streams_loop(bytes, state, additional_streams)
 }
@@ -1390,8 +1339,6 @@ type StreamsParser {
     folders: List(ParsedFolder),
     folder_unpack_sizes: List(List(Int)),
     substream_sizes: List(Int),
-    have_pack: Bool,
-    have_unpack: Bool,
   )
 }
 
@@ -1425,12 +1372,7 @@ fn parse_streams_loop(
           use #(pack_pos, pack_sizes, rest) <- result.try(parse_pack_info(rest))
           parse_streams_loop(
             rest,
-            StreamsParser(
-              ..state,
-              pack_pos: pack_pos,
-              pack_sizes: pack_sizes,
-              have_pack: True,
-            ),
+            StreamsParser(..state, pack_pos: pack_pos, pack_sizes: pack_sizes),
             additional_streams,
           )
         }
@@ -1444,7 +1386,6 @@ fn parse_streams_loop(
               ..state,
               folders: folders,
               folder_unpack_sizes: folder_unpack_sizes,
-              have_unpack: True,
             ),
             additional_streams,
           )
@@ -1458,13 +1399,11 @@ fn parse_streams_loop(
           // folder's final output and therefore the sum of its
           // substreams.
           let folder_totals = list.map(state.folder_unpack_sizes, last_of_list)
-          use #(_per_folder, substream_sizes, rest) <- result.try(
-            parse_sub_streams_info(
-              rest,
-              list.length(state.folders),
-              folder_totals,
-            ),
-          )
+          use #(substream_sizes, rest) <- result.try(parse_sub_streams_info(
+            rest,
+            list.length(state.folders),
+            folder_totals,
+          ))
           parse_streams_loop(
             rest,
             StreamsParser(..state, substream_sizes: substream_sizes),
@@ -1501,10 +1440,9 @@ fn parse_pack_info_body(
       case nid {
         n if n == nid_end -> Ok(#(pack_pos, sizes, rest))
         n if n == nid_size -> {
-          use #(read_sizes, rest) <- result.try(read_numbers(
-            rest,
-            num_pack_streams,
-          ))
+          use #(read_sizes, rest) <- result.try(
+            read_numbers(rest, num_pack_streams, []),
+          )
           parse_pack_info_body(rest, pack_pos, num_pack_streams, read_sizes)
         }
         n if n == nid_crc -> {
@@ -1572,10 +1510,9 @@ fn parse_unpack_info_body(
           // `folders` is populated by the time we get here.
           let total_size_count =
             list.fold(folders, 0, fn(acc, f) { acc + list.length(f.coders) })
-          use #(flat_sizes, rest) <- result.try(read_numbers(
-            rest,
-            total_size_count,
-          ))
+          use #(flat_sizes, rest) <- result.try(
+            read_numbers(rest, total_size_count, []),
+          )
           let grouped = split_unpack_sizes_by_folder(flat_sizes, folders, [])
           parse_unpack_info_body(rest, folders, grouped, additional_streams)
         }
@@ -1666,59 +1603,18 @@ fn decode_additional_streams(
         total_pack_size,
         "7z AdditionalStreamsInfo packed bytes",
       ))
-      decode_additional_streams_loop(
+      decode_all_folders(
         packed,
         folders,
         folder_unpack_sizes,
         pack_sizes,
+        option.None,
         limits,
         0,
+        "7z AdditionalStreamsInfo folder/unpack-size lists misaligned",
         [],
       )
     }
-  }
-}
-
-fn decode_additional_streams_loop(
-  packed: BitArray,
-  folders: List(ParsedFolder),
-  folder_unpack_sizes: List(List(Int)),
-  pack_sizes: List(Int),
-  limits: limit.Limits,
-  pack_cursor: Int,
-  acc: List(BitArray),
-) -> Result(List(BitArray), archive.ArchiveError) {
-  case folders, folder_unpack_sizes {
-    [], [] -> Ok(list.reverse(acc))
-    [folder, ..rest_folders], [unpack_sizes, ..rest_unpack] -> {
-      let stream_count = folder_packed_stream_count(folder)
-      let folder_pack_sizes = list.take(pack_sizes, stream_count)
-      let rest_pack_sizes = list.drop(pack_sizes, stream_count)
-      use folder_streams <- result.try(
-        slice_folder_streams(packed, pack_cursor, folder_pack_sizes, []),
-      )
-      use folder_plain <- result.try(decode_folder(
-        folder_streams,
-        folder,
-        unpack_sizes,
-        option.None,
-        limits,
-      ))
-      let next_cursor = pack_cursor + int.sum(folder_pack_sizes)
-      decode_additional_streams_loop(
-        packed,
-        rest_folders,
-        rest_unpack,
-        rest_pack_sizes,
-        limits,
-        next_cursor,
-        [folder_plain, ..acc],
-      )
-    }
-    _, _ ->
-      Error(archive.InvalidData(
-        message: "7z AdditionalStreamsInfo folder/unpack-size lists misaligned",
-      ))
   }
 }
 
@@ -1803,8 +1699,8 @@ fn parse_one_folder(
     )),
   )
   use #(coders, rest) <- result.try(parse_coders_loop(rest, num_coders, []))
-  let total_in = sum_coder_in_streams(coders, 0)
-  let total_out = sum_coder_out_streams(coders, 0)
+  let total_in = int.sum(list.map(coders, fn(coder) { coder.num_in_streams }))
+  let total_out = int.sum(list.map(coders, fn(coder) { coder.num_out_streams }))
   let num_bind_pairs = total_out - 1
   let num_packed_streams = total_in - num_bind_pairs
   case num_coders, total_in == total_out {
@@ -1813,7 +1709,7 @@ fn parse_one_folder(
       // Linear chain (every coder is (1 in, 1 out)) → use the
       // canonical (i, i-1) bind pair sequence and a single packed
       // stream.
-      use #(after_bind_pairs, _) <- result.try(consume_linear_bind_pairs(
+      use after_bind_pairs <- result.try(consume_linear_bind_pairs(
         rest,
         1,
         num_bind_pairs,
@@ -1831,7 +1727,7 @@ fn parse_one_folder(
       )
       use #(packed_indices, after_packed) <- result.try(
         case num_packed_streams > 1 {
-          True -> read_varint_list(after_bind_pairs, num_packed_streams, [])
+          True -> read_numbers(after_bind_pairs, num_packed_streams, [])
           False -> Ok(#([], after_bind_pairs))
         },
       )
@@ -1840,20 +1736,6 @@ fn parse_one_folder(
         after_packed,
       ))
     }
-  }
-}
-
-fn sum_coder_in_streams(coders: List(CoderSpec), acc: Int) -> Int {
-  case coders {
-    [] -> acc
-    [head, ..rest] -> sum_coder_in_streams(rest, acc + head.num_in_streams)
-  }
-}
-
-fn sum_coder_out_streams(coders: List(CoderSpec), acc: Int) -> Int {
-  case coders {
-    [] -> acc
-    [head, ..rest] -> sum_coder_out_streams(rest, acc + head.num_out_streams)
   }
 }
 
@@ -1872,26 +1754,12 @@ fn read_bind_pairs(
   }
 }
 
-fn read_varint_list(
-  bytes: BitArray,
-  remaining: Int,
-  acc: List(Int),
-) -> Result(#(List(Int), BitArray), archive.ArchiveError) {
-  case remaining {
-    0 -> Ok(#(list.reverse(acc), bytes))
-    _ -> {
-      use #(value, after_value) <- result.try(read_number(bytes))
-      read_varint_list(after_value, remaining - 1, [value, ..acc])
-    }
-  }
-}
-
 fn consume_linear_bind_pairs(
   bytes: BitArray,
   next_in_idx: Int,
   remaining: Int,
-) -> Result(#(BitArray, Nil), archive.ArchiveError) {
-  use <- bool.guard(when: remaining == 0, return: Ok(#(bytes, Nil)))
+) -> Result(BitArray, archive.ArchiveError) {
+  use <- bool.guard(when: remaining == 0, return: Ok(bytes))
   use #(in_idx, after_in) <- result.try(read_number(bytes))
   use #(out_idx, after_out) <- result.try(read_number(after_in))
   let expected_out_idx = next_in_idx - 1
@@ -1934,22 +1802,11 @@ fn parse_one_coder(
       let id_size = int.bitwise_and(flags, 0x0F)
       let is_complex = int.bitwise_and(flags, 0x10) != 0
       let has_attrs = int.bitwise_and(flags, 0x20) != 0
-      use coder_id_bytes <- result.try(slice_required(
+      use #(coder_id_bytes, after_coder_id) <- result.try(split_required(
         after_flags,
-        0,
         id_size,
         "7z coder id",
       ))
-      use after_coder_id <- result.try(
-        bit_array.slice(
-          after_flags,
-          id_size,
-          bit_array.byte_size(after_flags) - id_size,
-        )
-        |> result.replace_error(archive.InvalidData(
-          message: "7z coder id slice failed",
-        )),
-      )
       use coder_id <- result.try(classify_coder_id(coder_id_bytes))
       use #(num_in, num_out, after_streams) <- result.try(case is_complex {
         False -> Ok(#(1, 1, after_coder_id))
@@ -1961,48 +1818,24 @@ fn parse_one_coder(
           Ok(#(num_in_streams, num_out_streams, rest_b))
         }
       })
-      case has_attrs {
-        False ->
-          Ok(#(
-            CoderSpec(
-              id: coder_id,
-              properties: <<>>,
-              num_in_streams: num_in,
-              num_out_streams: num_out,
-            ),
-            after_streams,
-          ))
+      use #(properties, rest) <- result.map(case has_attrs {
+        False -> Ok(#(<<>>, after_streams))
         True -> {
           use #(attrs_size, after_attrs_size) <- result.try(read_number(
             after_streams,
           ))
-          use attrs <- result.try(slice_required(
-            after_attrs_size,
-            0,
-            attrs_size,
-            "7z coder attributes",
-          ))
-          use after_attrs <- result.try(
-            bit_array.slice(
-              after_attrs_size,
-              attrs_size,
-              bit_array.byte_size(after_attrs_size) - attrs_size,
-            )
-            |> result.replace_error(archive.InvalidData(
-              message: "7z coder attrs slice failed",
-            )),
-          )
-          Ok(#(
-            CoderSpec(
-              id: coder_id,
-              properties: attrs,
-              num_in_streams: num_in,
-              num_out_streams: num_out,
-            ),
-            after_attrs,
-          ))
+          split_required(after_attrs_size, attrs_size, "7z coder attributes")
         }
-      }
+      })
+      #(
+        CoderSpec(
+          id: coder_id,
+          properties:,
+          num_in_streams: num_in,
+          num_out_streams: num_out,
+        ),
+        rest,
+      )
     }
     _ -> Error(archive.InvalidData(message: "truncated 7z coder definition"))
   }
@@ -2098,9 +1931,9 @@ fn parse_files_loop(
       case nid {
         n if n == nid_end ->
           Ok(#(
-            HeaderFilesParsed(
+            HeaderFiles(
               names: case names {
-                [] -> dummy_names(num_files)
+                [] -> build_dummy_names(num_files, 0, [])
                 ns -> ns
               },
               empty_streams: case empty_streams {
@@ -2166,7 +1999,7 @@ fn parse_files_loop(
             size,
             "7z empty-file payload",
           ))
-          let empty_count = count_true(empty_streams)
+          let empty_count = list.count(empty_streams, fn(is_empty) { is_empty })
           let flags = bit_array_to_bool_list(payload, empty_count, [])
           parse_files_loop(
             after_payload,
@@ -2245,14 +2078,6 @@ fn parse_files_loop(
   }
 }
 
-fn count_true(bits: List(Bool)) -> Int {
-  case bits {
-    [] -> 0
-    [True, ..rest] -> 1 + count_true(rest)
-    [False, ..rest] -> count_true(rest)
-  }
-}
-
 // -- mtime block (NID 0x14) ------------------------------------------
 //
 // Windows FILETIME counts 100-nanosecond intervals since the Windows
@@ -2302,25 +2127,19 @@ fn parse_mtime_block(
       })
       use #(defined_flags, body_after_flags) <- result.try(case all_defined {
         1 -> Ok(#(list.repeat(True, num_files), external_bytes))
-        _ -> read_mtime_defined_flags(external_bytes, num_files)
+        _ -> {
+          use #(bits, rest) <- result.map(split_required(
+            external_bytes,
+            { num_files + 7 } / 8,
+            "7z mtime defined bitmap",
+          ))
+          #(bit_array_to_bool_list(bits, num_files, []), rest)
+        }
       })
       read_mtime_filetimes(body_after_flags, defined_flags, [])
     }
     _ -> Error(archive.InvalidData(message: "truncated 7z mtime block header"))
   }
-}
-
-fn read_mtime_defined_flags(
-  payload: BitArray,
-  num_files: Int,
-) -> Result(#(List(Bool), BitArray), archive.ArchiveError) {
-  let bitmap_size = { num_files + 7 } / 8
-  use #(bits, rest) <- result.try(split_required(
-    payload,
-    bitmap_size,
-    "7z mtime defined bitmap",
-  ))
-  Ok(#(bit_array_to_bool_list(bits, num_files, []), rest))
 }
 
 fn read_mtime_filetimes(
@@ -2337,11 +2156,10 @@ fn read_mtime_filetimes(
         // integer segment is truncated on the JavaScript target.
         <<low:little-size(32), high:little-size(32), tail:bytes>> -> {
           let unix_seconds = filetime_to_unix(high * 4_294_967_296 + low)
-          let safe = case unix_seconds < 0 {
-            True -> 0
-            False -> unix_seconds
-          }
-          read_mtime_filetimes(tail, rest, [option.Some(safe), ..acc])
+          read_mtime_filetimes(tail, rest, [
+            option.Some(int.max(unix_seconds, 0)),
+            ..acc
+          ])
         }
         _ ->
           Error(archive.InvalidData(
@@ -2349,10 +2167,6 @@ fn read_mtime_filetimes(
           ))
       }
   }
-}
-
-fn dummy_names(count: Int) -> List(String) {
-  build_dummy_names(count, 0, [])
 }
 
 fn build_dummy_names(
@@ -2498,10 +2312,8 @@ fn drop_bytes(
   count: Int,
   label: String,
 ) -> Result(BitArray, archive.ArchiveError) {
-  case bit_array.slice(bytes, count, bit_array.byte_size(bytes) - count) {
-    Ok(rest) -> Ok(rest)
-    Error(_) -> Error(archive.InvalidData(message: "truncated " <> label))
-  }
+  use #(_, rest) <- result.map(split_required(bytes, count, label))
+  rest
 }
 
 // SubStreamsInfo parser — each NID has a specific data layout, so the
@@ -2521,7 +2333,7 @@ fn parse_sub_streams_info(
   bytes: BitArray,
   num_folders: Int,
   folder_unpack_sizes: List(Int),
-) -> Result(#(List(Int), List(Int), BitArray), archive.ArchiveError) {
+) -> Result(#(List(Int), BitArray), archive.ArchiveError) {
   let initial = SubStreamsAcc(per_folder: [], explicit_sizes: [])
   use #(acc, rest) <- result.try(sub_streams_loop_collect(
     bytes,
@@ -2529,7 +2341,7 @@ fn parse_sub_streams_info(
     initial,
   ))
   let per_folder = case acc.per_folder {
-    [] -> repeat_one_per_folder(num_folders, [])
+    [] -> list.repeat(1, num_folders)
     values -> values
   }
   let total_substreams = int.sum(per_folder)
@@ -2541,7 +2353,7 @@ fn parse_sub_streams_info(
       [],
     )
   case list.length(sizes) == total_substreams {
-    True -> Ok(#(per_folder, sizes, rest))
+    True -> Ok(#(sizes, rest))
     False ->
       Error(archive.InvalidData(
         message: "7z SubStreamsInfo: derived substream count mismatch",
@@ -2564,7 +2376,7 @@ fn sub_streams_loop_collect(
         n if n == nid_end -> Ok(#(acc, rest))
         0x0D -> {
           // kNumUnPackStream: one varint per folder.
-          use #(counts, rest) <- result.try(read_numbers(rest, num_folders))
+          use #(counts, rest) <- result.try(read_numbers(rest, num_folders, []))
           sub_streams_loop_collect(
             rest,
             num_folders,
@@ -2576,15 +2388,13 @@ fn sub_streams_loop_collect(
           // When kNumUnPackStream was absent every folder has exactly
           // one substream and kSize carries no values.
           let per_folder = case acc.per_folder {
-            [] -> repeat_one_per_folder(num_folders, [])
+            [] -> list.repeat(1, num_folders)
             values -> values
           }
           let explicit_count = int.sum(per_folder) - list.length(per_folder)
-          let safe_count = case explicit_count > 0 {
-            True -> explicit_count
-            False -> 0
-          }
-          use #(sizes, rest) <- result.try(read_numbers(rest, safe_count))
+          use #(sizes, rest) <- result.try(
+            read_numbers(rest, int.max(explicit_count, 0), []),
+          )
           sub_streams_loop_collect(
             rest,
             num_folders,
@@ -2608,13 +2418,6 @@ fn sub_streams_loop_collect(
   }
 }
 
-fn repeat_one_per_folder(n: Int, acc: List(Int)) -> List(Int) {
-  case n {
-    0 -> acc
-    _ -> repeat_one_per_folder(n - 1, [1, ..acc])
-  }
-}
-
 fn derive_substream_sizes(
   per_folder: List(Int),
   folder_unpack_sizes: List(Int),
@@ -2631,7 +2434,7 @@ fn derive_substream_sizes(
         _ -> count - 1
       }
       let #(explicit, remaining) =
-        list_take(remaining_explicit, explicit_for_folder, [])
+        list.split(remaining_explicit, explicit_for_folder)
       let explicit_sum = int.sum(explicit)
       let derived = folder_total - explicit_sum
       let folder_sizes = case count {
@@ -2645,14 +2448,6 @@ fn derive_substream_sizes(
         list.append(list.reverse(folder_sizes), acc),
       )
     }
-  }
-}
-
-fn list_take(values: List(a), n: Int, acc: List(a)) -> #(List(a), List(a)) {
-  case values, n {
-    _, 0 -> #(list.reverse(acc), values)
-    [], _ -> #(list.reverse(acc), [])
-    [head, ..rest], _ -> list_take(rest, n - 1, [head, ..acc])
   }
 }
 
@@ -2708,12 +2503,18 @@ fn decode_archive(
       password,
       limits,
       parsed.pack_pos,
+      folders_misaligned,
       [],
     ),
   )
-  build_archive_entries(plain, parsed, limits)
+  build_archive_entries(bit_array.concat(plain), parsed, limits)
 }
 
+const folders_misaligned: String = "7z folder / unpack-size lists are misaligned"
+
+// Decodes each folder from its packed streams, which follow each other in
+// folder order from `pack_cursor`.  `misaligned` is the error message for
+// a header with a different number of folders and unpack-size lists.
 fn decode_all_folders(
   packed: BitArray,
   folders: List(ParsedFolder),
@@ -2722,10 +2523,11 @@ fn decode_all_folders(
   password: Option(String),
   limits: limit.Limits,
   pack_cursor: Int,
+  misaligned: String,
   acc: List(BitArray),
-) -> Result(BitArray, archive.ArchiveError) {
+) -> Result(List(BitArray), archive.ArchiveError) {
   case folders, folder_unpack_sizes {
-    [], [] -> Ok(bit_array.concat(list.reverse(acc)))
+    [], [] -> Ok(list.reverse(acc))
     [folder, ..rest_folders], [unpack_sizes, ..rest_unpack] -> {
       // A folder consumes `num_packed_streams` entries from the
       // global `pack_sizes` list.  Linear-chain folders take 1; BCJ2
@@ -2752,13 +2554,11 @@ fn decode_all_folders(
         password,
         limits,
         next_cursor,
+        misaligned,
         [folder_plain, ..acc],
       )
     }
-    _, _ ->
-      Error(archive.InvalidData(
-        message: "7z folder / unpack-size lists are misaligned",
-      ))
+    _, _ -> Error(archive.InvalidData(message: misaligned))
   }
 }
 
@@ -2963,7 +2763,12 @@ fn maybe_wrap_aes_chain_error(
       let original = case err {
         archive.InvalidData(message:) -> message
         archive.Unsupported(feature:) -> feature
-        other -> string_inspect(other)
+        archive.EntryRejected(..)
+        | archive.LimitExceeded(..)
+        | archive.FieldOverflow(..)
+        | archive.CommentUnsupported(..)
+        | archive.FormatMismatch(..)
+        | archive.CodecFailed(..) -> inspect(err)
       }
       archive.InvalidData(
         message: "7z AES decrypt produced invalid plaintext for the "
@@ -2974,7 +2779,9 @@ fn maybe_wrap_aes_chain_error(
   }
 }
 
-fn string_inspect(value: a) -> String {
+// The message for the errors without a text of their own has always been
+// the debug form, which differs between the targets.
+fn inspect(value: a) -> String {
   string.inspect(value)
 }
 
@@ -2989,8 +2796,14 @@ fn dispatch_coder(
     Lzma2 -> decode_lzma2_stream(packed, <<>>)
     LzmaCoder -> decode_raw_lzma(packed, spec.properties, unpack_sizes)
     CopyCoder -> decode_copy_coder(packed, unpack_sizes)
-    DeflateCoder -> decode_deflate_coder(packed, unpack_sizes, limits)
-    BZip2 -> decode_bzip2_coder(packed, unpack_sizes, limits)
+    // A raw DEFLATE stream, without a zlib or gzip wrapper.
+    DeflateCoder ->
+      deflate.decode_with_limits(bytes: packed, limits: limits)
+      |> verify_codec_output(unpack_sizes, "Deflate")
+    // A complete bzip2 stream, with the `BZh` magic.
+    BZip2 ->
+      bzip2.decode_with_limits(bytes: packed, limits: limits)
+      |> verify_codec_output(unpack_sizes, "BZip2")
     Delta -> decode_delta_coder(packed, spec.properties, unpack_sizes)
     BcjX86 -> decode_bcj_coder(packed, unpack_sizes, bcj.x86_decode, "x86")
     BcjPpc ->
@@ -3191,7 +3004,7 @@ fn derive_aes_key(
   salt salt: BitArray,
   num_cycles_power num_cycles_power: Int,
 ) -> Result(aes.ExpandedKey, archive.ArchiveError) {
-  let password_utf16le = utf16le_encode(password, <<>>)
+  let password_utf16le = append_utf16_le(<<>>, password)
   let digest = case num_cycles_power == aes_num_cycles_mask {
     True -> derive_aes_key_direct(salt, password_utf16le)
     False -> derive_aes_key_hashed(salt, password_utf16le, num_cycles_power)
@@ -3257,40 +3070,6 @@ fn aes_kdf_loop(
   }
 }
 
-// p7zip encodes the password as little-endian UTF-16 (the historical
-// Windows-only encoding 7z grew up with).  We use `string.to_utf_codepoints`
-// to walk the source codepoints and emit 16-bit code units per UTF-16
-// surrogate rules: BMP scalars below 0x10000 emit one little-endian
-// code unit, scalars from 0x10000..0x10FFFF emit a surrogate pair.
-fn utf16le_encode(source: String, acc: BitArray) -> BitArray {
-  case string.pop_grapheme(source) {
-    Ok(#(grapheme, rest)) ->
-      utf16le_encode(rest, utf16le_append_grapheme(grapheme, acc))
-    // `string.pop_grapheme` only returns `Error(Nil)` on an empty
-    // string — there's no other error variant.  Use `result.unwrap`
-    // to keep the linter happy without inventing a fallback.
-    _ -> acc
-  }
-}
-
-fn utf16le_append_grapheme(grapheme: String, acc: BitArray) -> BitArray {
-  string.to_utf_codepoints(grapheme)
-  |> list.fold(acc, fn(running, codepoint) {
-    utf16le_append_codepoint(string.utf_codepoint_to_int(codepoint), running)
-  })
-}
-
-fn utf16le_append_codepoint(scalar: Int, acc: BitArray) -> BitArray {
-  use <- bool.guard(when: scalar < 0x10000, return: <<
-    acc:bits,
-    scalar:little-size(16),
-  >>)
-  let adjusted = scalar - 0x10000
-  let high = 0xD800 + int.bitwise_shift_right(adjusted, 10)
-  let low = 0xDC00 + int.bitwise_and(adjusted, 0x3FF)
-  <<acc:bits, high:little-size(16), low:little-size(16)>>
-}
-
 // AES-CBC encryption: pad `plaintext` to a 16-byte boundary with
 // zeros, then for each 16-byte block XOR it with the previous
 // ciphertext block (or `iv` for the first) and AES-encrypt the
@@ -3304,16 +3083,10 @@ fn aes_cbc_encrypt(
   iv: BitArray,
 ) -> Result(BitArray, archive.ArchiveError) {
   let plaintext_size = bit_array.byte_size(plaintext)
-  let remainder = int.bitwise_and(plaintext_size, aes_block_size - 1)
-  let padding_bytes = case remainder {
-    0 -> 0
-    used -> aes_block_size - used
-  }
-  let padding = case padding_bytes {
-    0 -> <<>>
-    _ -> <<0:size({ padding_bytes * 8 })>>
-  }
-  let padded = <<plaintext:bits, padding:bits>>
+  let padded = <<
+    plaintext:bits,
+    bytes.repeat(0, bytes.padding(plaintext_size, aes_block_size)):bits,
+  >>
   aes_cbc_encrypt_loop(padded, key, iv_or_zero(iv), <<>>)
 }
 
@@ -3326,7 +3099,7 @@ fn aes_cbc_encrypt_loop(
   case plaintext {
     <<>> -> Ok(acc)
     <<block:bytes-size(16), rest:bytes>> -> {
-      let xored = xor_bit_arrays(block, prev_block)
+      let xored = bytes.xor(block, prev_block)
       use ciphertext_block <- result.try(
         aes.encrypt_block(key, xored)
         |> result.replace_error(archive.InvalidData(
@@ -3393,32 +3166,13 @@ fn aes_cbc_decrypt_loop(
           message: "7z AES decrypt_block rejected a 16-byte ciphertext block",
         )),
       )
-      let plaintext_block = xor_bit_arrays(decrypted, prev_block)
+      let plaintext_block = bytes.xor(decrypted, prev_block)
       aes_cbc_decrypt_loop(rest, key, block, <<acc:bits, plaintext_block:bits>>)
     }
     _ ->
       Error(archive.InvalidData(
         message: "7z AES ciphertext tail shorter than 16 bytes",
       ))
-  }
-}
-
-fn xor_bit_arrays(left: BitArray, right: BitArray) -> BitArray {
-  xor_bit_arrays_loop(left, right, <<>>)
-}
-
-fn xor_bit_arrays_loop(
-  left: BitArray,
-  right: BitArray,
-  acc: BitArray,
-) -> BitArray {
-  case left, right {
-    <<left_byte, left_rest:bytes>>, <<right_byte, right_rest:bytes>> ->
-      xor_bit_arrays_loop(left_rest, right_rest, <<
-        acc:bits,
-        int.bitwise_exclusive_or(left_byte, right_byte),
-      >>)
-    _, _ -> acc
   }
 }
 
@@ -3440,53 +3194,25 @@ fn decode_copy_coder(
   unpack_sizes: List(Int),
 ) -> Result(BitArray, archive.ArchiveError) {
   let target = folder_unpack_total(unpack_sizes)
-  let packed_size = bit_array.byte_size(packed)
-  case packed_size >= target {
-    True ->
-      case bit_array.slice(packed, 0, target) {
-        Ok(b) -> Ok(b)
-        Error(_) ->
-          Error(archive.InvalidData(message: "7z Copy coder slice failed"))
-      }
-    False ->
+  case bytes.split(packed, target) {
+    Ok(#(plain, _tail)) -> Ok(plain)
+    Error(Nil) ->
       Error(archive.InvalidData(
         message: "7z Copy coder packed size "
-        <> int.to_string(packed_size)
+        <> int.to_string(bit_array.byte_size(packed))
         <> " < declared unpack size "
         <> int.to_string(target),
       ))
   }
 }
 
-// 7z's Deflate coder carries a raw DEFLATE stream (no zlib / gzip
-// wrapper), which is exactly what `deflate.decode` expects.  Limits
-// are threaded through `decode_with_limits` so a corrupted stream
-// that decompresses past `max_output_bytes` surfaces as the typed
-// limit error instead of allocating without bound.
-fn decode_deflate_coder(
-  packed: BitArray,
+fn verify_codec_output(
+  decoded: Result(BitArray, codec.CodecError),
   unpack_sizes: List(Int),
-  limits: limit.Limits,
+  coder_name: String,
 ) -> Result(BitArray, archive.ArchiveError) {
-  let target = folder_unpack_total(unpack_sizes)
-  case deflate.decode_with_limits(bytes: packed, limits: limits) {
-    Ok(plain) -> verify_unpack_size(plain, target, "Deflate")
-    Error(err) -> Error(codec_to_archive(err))
-  }
-}
-
-// 7z's BZip2 coder carries a complete bzip2 stream (BZh magic and
-// all), so we delegate directly to `bzip2.decode_with_limits`.
-fn decode_bzip2_coder(
-  packed: BitArray,
-  unpack_sizes: List(Int),
-  limits: limit.Limits,
-) -> Result(BitArray, archive.ArchiveError) {
-  let target = folder_unpack_total(unpack_sizes)
-  case bzip2.decode_with_limits(bytes: packed, limits: limits) {
-    Ok(plain) -> verify_unpack_size(plain, target, "BZip2")
-    Error(err) -> Error(codec_to_archive(err))
-  }
+  use plain <- result.try(decoded |> result.map_error(codec_to_archive))
+  verify_unpack_size(plain, folder_unpack_total(unpack_sizes), coder_name)
 }
 
 // Cross-check the codec output length against the folder's declared
@@ -3520,98 +3246,56 @@ fn decode_lzma2_stream(
 ) -> Result(BitArray, archive.ArchiveError) {
   case payload {
     <<0x00, _:bytes>> -> Ok(output)
-    <<control, _:bytes>> if control == 0x01 || control == 0x02 -> {
-      case payload {
-        <<_control, sh, sl, rest:bytes>> -> {
-          let size = int.bitwise_or(int.bitwise_shift_left(sh, 8), sl) + 1
-          case bit_array.slice(rest, 0, size) {
-            Ok(chunk) ->
-              case
-                bit_array.slice(rest, size, bit_array.byte_size(rest) - size)
-              {
-                Ok(after) ->
-                  decode_lzma2_stream(after, bit_array.concat([output, chunk]))
-                Error(_) ->
-                  Error(archive.InvalidData(
-                    message: "truncated 7z LZMA2 uncompressed chunk",
-                  ))
-              }
-            Error(_) ->
-              Error(archive.InvalidData(
-                message: "truncated 7z LZMA2 chunk body",
-              ))
-          }
-        }
-        _ ->
-          Error(archive.InvalidData(message: "truncated 7z LZMA2 chunk header"))
+    _ ->
+      case decode_lzma2_chunk(payload) {
+        Ok(#(chunk, after)) ->
+          decode_lzma2_stream(after, bit_array.concat([output, chunk]))
+        Error(error) -> Error(error)
       }
-    }
-    <<control, usize_high, usize_low, csize_high, csize_low, rest:bytes>>
-      if control >= 0x80
+  }
+}
+
+// Decodes one LZMA2 chunk and returns its bytes with the rest of the
+// payload.
+fn decode_lzma2_chunk(
+  payload: BitArray,
+) -> Result(#(BitArray, BitArray), archive.ArchiveError) {
+  case payload {
+    <<control, size:size(16)-big, rest:bytes>>
+      if control == 0x01 || control == 0x02
+    -> split_required(rest, size + 1, "7z LZMA2 chunk body")
+    <<control, _:bytes>> if control == 0x01 || control == 0x02 ->
+      Error(archive.InvalidData(message: "truncated 7z LZMA2 chunk header"))
+    <<control, usize_low:size(16)-big, csize:size(16)-big, rest:bytes>>
+      if control >= 0xC0
     -> {
       let usize =
-        int.bitwise_or(
-          int.bitwise_shift_left(int.bitwise_and(control, 0x1F), 16),
-          int.bitwise_or(int.bitwise_shift_left(usize_high, 8), usize_low),
-        )
+        int.bitwise_shift_left(int.bitwise_and(control, 0x1F), 16)
+        + usize_low
         + 1
-      let csize =
-        int.bitwise_or(int.bitwise_shift_left(csize_high, 8), csize_low) + 1
-      case control >= 0xC0 {
-        True -> {
-          case rest {
-            <<props_byte, rest_after_props:bytes>> -> {
-              case lzma.properties_of_byte(props_byte) {
-                Ok(parsed_props) -> {
-                  case bit_array.slice(rest_after_props, 0, csize) {
-                    Ok(lzma_data) -> {
-                      case
-                        bit_array.slice(
-                          rest_after_props,
-                          csize,
-                          bit_array.byte_size(rest_after_props) - csize,
-                        )
-                      {
-                        Ok(after_chunk) ->
-                          case lzma.new(lzma_data, parsed_props, 32_000_000) {
-                            Ok(dec) ->
-                              case lzma.decode_into(dec, usize) {
-                                Ok(#(decoded, _state)) ->
-                                  decode_lzma2_stream(
-                                    after_chunk,
-                                    bit_array.concat([output, decoded]),
-                                  )
-                                Error(err) -> Error(codec_to_archive(err))
-                              }
-                            Error(err) -> Error(codec_to_archive(err))
-                          }
-                        Error(_) ->
-                          Error(archive.InvalidData(
-                            message: "truncated 7z LZMA chunk",
-                          ))
-                      }
-                    }
-                    Error(_) ->
-                      Error(archive.InvalidData(
-                        message: "truncated 7z LZMA chunk body",
-                      ))
-                  }
-                }
-                Error(err) -> Error(codec_to_archive(err))
-              }
-            }
-            _ ->
-              Error(archive.InvalidData(
-                message: "truncated 7z LZMA properties byte",
-              ))
-          }
-        }
-        False ->
-          Error(archive.Unsupported(
-            feature: "7z LZMA2 chunks without inline properties",
+      use #(props_byte, rest) <- result.try(case rest {
+        <<props_byte, rest:bytes>> -> Ok(#(props_byte, rest))
+        _ ->
+          Error(archive.InvalidData(
+            message: "truncated 7z LZMA properties byte",
           ))
-      }
+      })
+      use props <- result.try(
+        lzma.properties_of_byte(props_byte)
+        |> result.map_error(codec_to_archive),
+      )
+      use #(data, after) <- result.try(split_required(
+        rest,
+        csize + 1,
+        "7z LZMA chunk body",
+      ))
+      use decoded <- result.map(run_lzma(data, props, usize))
+      #(decoded, after)
     }
+    <<control, _:size(32), _:bytes>> if control >= 0x80 ->
+      Error(archive.Unsupported(
+        feature: "7z LZMA2 chunks without inline properties",
+      ))
     _ -> Error(archive.InvalidData(message: "invalid 7z LZMA2 control byte"))
   }
 }
@@ -3621,33 +3305,31 @@ fn decode_raw_lzma(
   props: BitArray,
   unpack_sizes: List(Int),
 ) -> Result(BitArray, archive.ArchiveError) {
-  let target = case unpack_sizes {
-    [size, ..] -> size
-    [] -> 0
-  }
   case props {
-    <<props_byte, _:bytes>> ->
-      case lzma.properties_of_byte(props_byte) {
-        Ok(parsed_props) -> {
-          // 7z's raw LZMA payload starts directly with the range
-          // coder's 5 priming bytes (the first of which must be zero
-          // per the LZMA specification).  Unlike the LZMA2 wrapper
-          // used inside xz, the priming byte is NOT injected by the
-          // surrounding format, so do not prepend another zero.
-          case lzma.new(packed, parsed_props, 32_000_000) {
-            Ok(dec) ->
-              case lzma.decode_into(dec, target) {
-                Ok(#(decoded, _state)) -> Ok(decoded)
-                Error(err) -> Error(codec_to_archive(err))
-              }
-            Error(err) -> Error(codec_to_archive(err))
-          }
-        }
-        Error(err) -> Error(codec_to_archive(err))
-      }
+    <<props_byte, _:bytes>> -> {
+      // 7z's raw LZMA payload starts directly with the range coder's 5
+      // priming bytes (the first of which must be zero per the LZMA
+      // specification).
+      use props <- result.try(
+        lzma.properties_of_byte(props_byte)
+        |> result.map_error(codec_to_archive),
+      )
+      run_lzma(packed, props, folder_unpack_total(unpack_sizes))
+    }
     _ ->
       Error(archive.InvalidData(message: "7z raw LZMA coder missing properties"))
   }
+}
+
+fn run_lzma(
+  data: BitArray,
+  props: lzma.Properties,
+  size: Int,
+) -> Result(BitArray, archive.ArchiveError) {
+  lzma.new(data, props, 32_000_000)
+  |> result.try(lzma.decode_into(_, size))
+  |> result.map(fn(decoded) { decoded.0 })
+  |> result.map_error(codec_to_archive)
 }
 
 fn codec_to_archive(err: codec.CodecError) -> archive.ArchiveError {
@@ -3673,7 +3355,7 @@ fn build_archive_entries(
   // the entry loop has one size per file regardless of which shape the
   // producer wrote.
   let substream_sizes = case parsed.substream_sizes {
-    [] -> derive_substream_sizes_from_folders(parsed.folder_unpack_sizes)
+    [] -> list.map(parsed.folder_unpack_sizes, last_of_list)
     values -> values
   }
   build_entries_loop(
@@ -3694,18 +3376,6 @@ fn build_archive_entries(
       comment: option.None,
     )
   })
-}
-
-// Each folder's "final" output size lives at the end of its
-// `coders_unpack_size` list (the last coder in the chain emits the
-// folder output).  For a 1-coder folder that's the only entry; for a
-// 2-coder simple chain it's the second one.  We assume one file per
-// folder, which is the only multi-folder shape packkit currently
-// accepts.
-fn derive_substream_sizes_from_folders(
-  folder_unpack_sizes: List(List(Int)),
-) -> List(Int) {
-  list.map(folder_unpack_sizes, last_of_list)
 }
 
 fn last_of_list(values: List(Int)) -> Int {
@@ -3960,13 +3630,6 @@ fn read_number_body(
 
 fn read_numbers(
   bytes: BitArray,
-  count: Int,
-) -> Result(#(List(Int), BitArray), archive.ArchiveError) {
-  read_numbers_loop(bytes, count, [])
-}
-
-fn read_numbers_loop(
-  bytes: BitArray,
   remaining: Int,
   acc: List(Int),
 ) -> Result(#(List(Int), BitArray), archive.ArchiveError) {
@@ -3974,7 +3637,7 @@ fn read_numbers_loop(
     0 -> Ok(#(list.reverse(acc), bytes))
     _ -> {
       use #(value, rest) <- result.try(read_number(bytes))
-      read_numbers_loop(rest, remaining - 1, [value, ..acc])
+      read_numbers(rest, remaining - 1, [value, ..acc])
     }
   }
 }

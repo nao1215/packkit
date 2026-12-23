@@ -35,7 +35,7 @@ const max_uncompressed_chunk: Int = 65_536
 /// Encode `bytes` as a framed Snappy stream.  Each chunk is stored
 /// compressed when that is shorter, and uncompressed otherwise.
 pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
-  let chunks = encode_uncompressed_chunks(bytes, [])
+  let chunks = encode_chunks(bytes, [])
   Ok(bit_array.concat([stream_identifier, chunks]))
 }
 
@@ -81,18 +81,12 @@ fn raw_decode_with_limits(
   }
 }
 
-fn encode_uncompressed_chunks(
-  remaining: BitArray,
-  acc: List(BitArray),
-) -> BitArray {
+fn encode_chunks(remaining: BitArray, acc: List(BitArray)) -> BitArray {
   let total = bit_array.byte_size(remaining)
   case total {
     0 -> bit_array.concat(list.reverse(acc))
     _ -> {
-      let chunk_size = case total > max_uncompressed_chunk {
-        True -> max_uncompressed_chunk
-        False -> total
-      }
+      let chunk_size = int.min(total, max_uncompressed_chunk)
       let #(chunk, after) = bytes.split_at(remaining, chunk_size)
 
       let crc = checksum.snappy_mask(crc: checksum.crc32c(data: chunk))
@@ -102,33 +96,24 @@ fn encode_uncompressed_chunks(
       // uncompressed chunk body is the chunk bytes verbatim.
       let raw_body = encode_raw_block(chunk, chunk_size)
       let raw_body_size = bit_array.byte_size(raw_body)
-      let framed = case raw_body_size < chunk_size {
-        True -> {
-          let payload_size = raw_body_size + 4
-          let header = <<
-            chunk_compressed,
-            payload_size:size(24)-little,
-            crc:size(32)-little,
-          >>
-          bit_array.concat([header, raw_body])
-        }
-        False -> {
-          let payload_size = chunk_size + 4
-          let header = <<
-            chunk_uncompressed,
-            payload_size:size(24)-little,
-            crc:size(32)-little,
-          >>
-          bit_array.concat([header, chunk])
-        }
+      let #(chunk_type, body) = case raw_body_size < chunk_size {
+        True -> #(chunk_compressed, raw_body)
+        False -> #(chunk_uncompressed, chunk)
       }
-      encode_uncompressed_chunks(after, [framed, ..acc])
+      let payload_size = bit_array.byte_size(body) + 4
+      let framed = <<
+        chunk_type,
+        payload_size:size(24)-little,
+        crc:size(32)-little,
+        body:bits,
+      >>
+      encode_chunks(after, [framed, ..acc])
     }
   }
 }
 
 fn encode_raw_block(bytes: BitArray, size: Int) -> BitArray {
-  let varint = write_varint(size)
+  let varint = bytes.varint(size)
   let body = compress_raw_body(bytes, size)
   bit_array.concat([varint, body])
 }
@@ -231,22 +216,6 @@ fn read_varint(
       }
     }
     _ -> Error(codec.InvalidData(message: "snappy: truncated varint length"))
-  }
-}
-
-fn write_varint(value: Int) -> BitArray {
-  write_varint_loop(value, <<>>)
-}
-
-fn write_varint_loop(value: Int, acc: BitArray) -> BitArray {
-  case value < 0x80 {
-    True -> bit_array.concat([acc, <<value>>])
-    False -> {
-      let low = int.bitwise_and(value, 0x7F)
-      let high = int.bitwise_shift_right(value, 7)
-      let byte_value = int.bitwise_or(low, 0x80)
-      write_varint_loop(high, bit_array.concat([acc, <<byte_value>>]))
-    }
   }
 }
 

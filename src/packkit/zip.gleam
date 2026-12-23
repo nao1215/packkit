@@ -192,7 +192,11 @@ pub fn encode(
     None -> <<>>
   }
   let comment_size = bit_array.byte_size(comment_bytes)
-  use _ <- result.try(check_u16(comment_size, "archive_comment_length"))
+  use _ <- result.try(check_range(
+    comment_size,
+    u16_max,
+    "archive_comment_length",
+  ))
 
   // Decide whether the EOCD record needs Zip64 extensions.  Any of:
   //  * total entry count > 65535
@@ -209,18 +213,9 @@ pub fn encode(
     True -> build_zip64_eocd_and_locator(count, central_size, central_offset)
   }
 
-  let eocd_total_entries = case count > u16_max {
-    True -> u16_max
-    False -> count
-  }
-  let eocd_central_size = case central_size > u32_max {
-    True -> u32_max
-    False -> central_size
-  }
-  let eocd_central_offset = case central_offset > u32_max {
-    True -> u32_max
-    False -> central_offset
-  }
+  let eocd_total_entries = int.min(count, u16_max)
+  let eocd_central_size = int.min(central_size, u32_max)
+  let eocd_central_offset = int.min(central_offset, u32_max)
 
   let eocd =
     bit_array.concat([
@@ -292,26 +287,13 @@ const u16_max: Int = 0xFFFF
 
 const u32_max: Int = 0xFFFFFFFF
 
-fn check_u16(value: Int, field: String) -> Result(Nil, archive.ArchiveError) {
-  case value < 0 || value > u16_max {
-    True ->
-      Error(archive.FieldOverflow(
-        field: "zip " <> field,
-        value: value,
-        max: u16_max,
-      ))
-    False -> Ok(Nil)
-  }
-}
-
-fn check_u32(value: Int, field: String) -> Result(Nil, archive.ArchiveError) {
-  case value < 0 || value > u32_max {
-    True ->
-      Error(archive.FieldOverflow(
-        field: "zip " <> field,
-        value: value,
-        max: u32_max,
-      ))
+fn check_range(
+  value: Int,
+  max: Int,
+  field: String,
+) -> Result(Nil, archive.ArchiveError) {
+  case value < 0 || value > max {
+    True -> Error(archive.FieldOverflow(field: "zip " <> field, value:, max:))
     False -> Ok(Nil)
   }
 }
@@ -380,56 +362,37 @@ fn decode_internal(
   ))
 }
 
-/// Walk every entry once with `list.fold`, accumulating the running
-/// byte offset alongside the local-file + central-directory record
-/// lists.  Using `list.fold` here (instead of an explicit
-/// tail-recursive helper) keeps the encoder iterative on the
-/// JavaScript target, which doesn't TCO Gleam recursion and would
-/// otherwise blow its call stack on archives with tens of thousands
-/// of entries (and so couldn't ever build a Zip64-sized archive).
+/// Encodes every entry and returns the local-file and central-directory
+/// records.  `list.try_fold` keeps the walk iterative on the JavaScript
+/// target, so archives with tens of thousands of entries do not exhaust
+/// its call stack.
 fn encode_entries(
-  remaining: List(archive.Entry),
+  entries: List(archive.Entry),
   method: Method,
 ) -> Result(#(List(BitArray), List(BitArray)), archive.ArchiveError) {
-  let init = EncodeFold(offset: 0, local_acc: [], central_acc: [], error: None)
-  let folded =
-    list.fold(remaining, init, fn(state, entry_value) {
-      case state.error {
-        Some(_) -> state
-        None ->
-          case encode_entry(entry_value, state.offset, method) {
-            Ok(#(local_record, central_record, advance)) ->
-              EncodeFold(
-                offset: state.offset + advance,
-                local_acc: [local_record, ..state.local_acc],
-                central_acc: [central_record, ..state.central_acc],
-                error: None,
-              )
-            Error(e) -> EncodeFold(..state, error: Some(e))
-          }
-      }
-    })
-  case folded.error {
-    Some(e) -> Error(e)
-    None ->
-      Ok(#(list.reverse(folded.local_acc), list.reverse(folded.central_acc)))
-  }
-}
-
-type EncodeFold {
-  EncodeFold(
-    offset: Int,
-    local_acc: List(BitArray),
-    central_acc: List(BitArray),
-    error: Option(archive.ArchiveError),
+  use #(local_records, central_records, _size) <- result.map(
+    list.try_fold(entries, #([], [], 0), fn(state, entry_value) {
+      let #(local_records, central_records, offset) = state
+      use #(local_record, central_record) <- result.map(encode_entry(
+        entry_value,
+        offset,
+        method,
+      ))
+      #(
+        [local_record, ..local_records],
+        [central_record, ..central_records],
+        offset + bit_array.byte_size(local_record),
+      )
+    }),
   )
+  #(list.reverse(local_records), list.reverse(central_records))
 }
 
 fn encode_entry(
   value: archive.Entry,
   offset: Int,
   method: Method,
-) -> Result(#(BitArray, BitArray, Int), archive.ArchiveError) {
+) -> Result(#(BitArray, BitArray), archive.ArchiveError) {
   let raw_path = value.path
   use #(is_directory, raw_body) <- result.try(case value.kind {
     archive.File(body) -> Ok(#(False, body))
@@ -468,42 +431,30 @@ fn encode_entry(
     False -> method
   }
 
-  use #(method_code, compressed_body) <- result.try(case entry_method {
-    Store -> Ok(#(method_store, raw_body))
-    Deflate ->
-      deflate.encode(bytes: raw_body)
-      |> result.map(fn(b) { #(method_deflate, b) })
-      |> result.map_error(codec_to_archive_error(_, canonical_path))
-    Bzip2 ->
-      bzip2.encode(bytes: raw_body)
-      |> result.map(fn(b) { #(method_bzip2, b) })
-      |> result.map_error(codec_to_archive_error(_, canonical_path))
-    Lzma -> Ok(#(method_lzma, encode_pkware_lzma(raw_body)))
-    Zstd ->
-      zstd.encode(bytes: raw_body)
-      |> result.map(fn(b) { #(method_zstd, b) })
-      |> result.map_error(codec_to_archive_error(_, canonical_path))
-    Xz ->
-      xz.encode(bytes: raw_body)
-      |> result.map(fn(b) { #(method_xz, b) })
-      |> result.map_error(codec_to_archive_error(_, canonical_path))
-  })
+  use #(method_code, compressed_body) <- result.try(
+    compress_body(raw_body, entry_method)
+    |> result.map_error(codec_to_archive_error(_, canonical_path)),
+  )
 
   let comp_size = bit_array.byte_size(compressed_body)
 
   // CRC32 and external attributes never need Zip64 — they're 32-bit
   // values per spec.
-  use _ <- result.try(check_u32(crc, "crc32"))
+  use _ <- result.try(check_range(crc, u32_max, "crc32"))
 
   let mode = value.mode
   let external_attrs = case is_directory {
     True -> int.bitwise_or(external_attr_dir, int.bitwise_shift_left(mode, 16))
     False -> int.bitwise_shift_left(mode, 16)
   }
-  use _ <- result.try(check_u32(external_attrs, "external_attributes"))
-  use _ <- result.try(check_u32(value.modified_at, "modified_at"))
-  use _ <- result.try(check_u32(value.user_id, "uid"))
-  use _ <- result.try(check_u32(value.group_id, "gid"))
+  use _ <- result.try(check_range(
+    external_attrs,
+    u32_max,
+    "external_attributes",
+  ))
+  use _ <- result.try(check_range(value.modified_at, u32_max, "modified_at"))
+  use _ <- result.try(check_range(value.user_id, u32_max, "uid"))
+  use _ <- result.try(check_range(value.group_id, u32_max, "gid"))
 
   // Decide whether the per-entry record needs a Zip64 extra field.
   // The local file header carries comp_size + uncomp_size; if either
@@ -514,18 +465,9 @@ fn encode_entry(
   let local_needs_zip64 = uncomp_size > u32_max || comp_size > u32_max
   let central_needs_zip64 = local_needs_zip64 || offset > u32_max
 
-  let local_uncomp_slot = case uncomp_size > u32_max {
-    True -> u32_max
-    False -> uncomp_size
-  }
-  let local_comp_slot = case comp_size > u32_max {
-    True -> u32_max
-    False -> comp_size
-  }
-  let central_offset_slot = case offset > u32_max {
-    True -> u32_max
-    False -> offset
-  }
+  let local_uncomp_slot = int.min(uncomp_size, u32_max)
+  let local_comp_slot = int.min(comp_size, u32_max)
+  let central_offset_slot = int.min(offset, u32_max)
 
   // Derive per-entry timestamp fields from `Entry.modified_at`.
   // The DOS pair is written into the fixed-width header slots; when
@@ -552,30 +494,19 @@ fn encode_entry(
     False -> <<>>
   }
 
+  // The local Zip64 extra MUST include BOTH size fields per APPNOTE
+  // §4.5.3, regardless of which one triggered the overflow.
   let zip64_local_extra = case local_needs_zip64 {
     False -> <<>>
-    True ->
-      // The local Zip64 extra MUST include BOTH size fields per
-      // APPNOTE §4.5.3, regardless of which one triggered the
-      // overflow.
-      build_zip64_extra(Some(uncomp_size), Some(comp_size), None)
+    True -> build_zip64_extra([uncomp_size, comp_size])
   }
   let zip64_central_extra = case central_needs_zip64 {
     False -> <<>>
     True ->
       build_zip64_extra(
-        case uncomp_size > u32_max {
-          True -> Some(uncomp_size)
-          False -> None
-        },
-        case comp_size > u32_max {
-          True -> Some(comp_size)
-          False -> None
-        },
-        case offset > u32_max {
-          True -> Some(offset)
-          False -> None
-        },
+        list.filter([uncomp_size, comp_size, offset], fn(value) {
+          value > u32_max
+        }),
       )
   }
   // Concatenate Zip64 extras (when present) with the Extended
@@ -588,10 +519,7 @@ fn encode_entry(
   let central_extra =
     bit_array.concat([zip64_central_extra, unix_ts_extra, unix_uid_gid_extra])
 
-  let version_needed = case
-    local_needs_zip64 || central_needs_zip64,
-    method_code
-  {
+  let version_needed = case central_needs_zip64, method_code {
     True, _ -> version_needed_zip64
     False, m if m == method_deflate -> version_needed_deflate
     False, m if m == method_bzip2 -> version_needed_bzip2
@@ -642,7 +570,6 @@ fn encode_entry(
     ])
 
   let local_record = bit_array.concat([local_header, compressed_body])
-  let local_record_size = bit_array.byte_size(local_record)
 
   let central_record =
     bit_array.concat([
@@ -667,7 +594,24 @@ fn encode_entry(
       central_extra,
     ])
 
-  Ok(#(local_record, central_record, local_record_size))
+  Ok(#(local_record, central_record))
+}
+
+// Compresses the body of an entry and returns it with the method id.
+fn compress_body(
+  body: BitArray,
+  method: Method,
+) -> Result(#(Int, BitArray), codec.CodecError) {
+  let #(code, compressed) = case method {
+    Store -> #(method_store, Ok(body))
+    Deflate -> #(method_deflate, deflate.encode(bytes: body))
+    Bzip2 -> #(method_bzip2, bzip2.encode(bytes: body))
+    Lzma -> #(method_lzma, Ok(encode_pkware_lzma(body)))
+    Zstd -> #(method_zstd, zstd.encode(bytes: body))
+    Xz -> #(method_xz, xz.encode(bytes: body))
+  }
+  use compressed <- result.map(compressed)
+  #(code, compressed)
 }
 
 // -- MS-DOS date/time <-> Unix seconds -------------------------------
@@ -816,31 +760,21 @@ fn days_from_civil(year: Int, month: Int, day: Int) -> Int {
 // decoder side already handles arbitrary flag combinations.
 fn build_unix_ts_extra_mtime(mtime: Int) -> BitArray {
   let body = <<unix_ts_flag_mtime, mtime:little-size(32)>>
-  bit_array.concat([
-    le16(unix_ts_extra_id),
-    le16(bit_array.byte_size(body)),
-    body,
-  ])
+  extra_field(unix_ts_extra_id, body)
 }
 
 // Scan the extras blob for a UT field and return the mtime if the
 // field is present and its `mtime` flag bit is set.  Other flag bits
 // (atime, ctime) are skipped — packkit's entry model has no atime /
 // ctime fields yet.
-fn find_unix_ts_extra_mtime(extra: BitArray) -> Option(Int) {
+fn find_unix_ts_extra_mtime(extra: BitArray) -> Result(Int, Nil) {
   case find_extra_field(extra, unix_ts_extra_id) {
-    Error(_) -> None
-    Ok(body) ->
-      case body {
-        <<flags, mtime:little-size(32), _:bytes>> ->
-          case
-            int.bitwise_and(flags, unix_ts_flag_mtime) == unix_ts_flag_mtime
-          {
-            True -> Some(mtime)
-            False -> None
-          }
-        _ -> None
+    Ok(<<flags, mtime:little-size(32), _:bytes>>) ->
+      case int.bitwise_and(flags, unix_ts_flag_mtime) == unix_ts_flag_mtime {
+        True -> Ok(mtime)
+        False -> Error(Nil)
       }
+    _ -> Error(Nil)
   }
 }
 
@@ -857,15 +791,11 @@ fn build_unix_uid_gid_extra(uid: Int, gid: Int) -> BitArray {
     0x04,
     gid:little-size(32),
   >>
-  bit_array.concat([
-    le16(unix_uid_gid_new_extra_id),
-    le16(bit_array.byte_size(body)),
-    body,
-  ])
+  extra_field(unix_uid_gid_new_extra_id, body)
 }
 
 // Scan the extras blob for either UID/GID extra and return
-// `Some(#(uid, gid))` when one is found.  The new form (0x7875)
+// `Ok(#(uid, gid))` when one is found.  The new form (0x7875)
 // supports variable widths but in practice every writer emits
 // 4-byte values, so we accept 1/2/4-byte widths defensively and
 // reject anything else.  The old form (0x7855) is fixed at 2 bytes
@@ -873,137 +803,61 @@ fn build_unix_uid_gid_extra(uid: Int, gid: Int) -> BitArray {
 // the local one carries the values), so a missing-old-form match
 // is not an error.  When both forms are present we prefer the new
 // one.
-fn find_unix_uid_gid_in_extra(extra: BitArray) -> Option(#(Int, Int)) {
-  case find_unix_uid_gid_new(extra) {
-    Some(pair) -> Some(pair)
-    None -> find_unix_uid_gid_old(extra)
-  }
+fn find_unix_uid_gid_in_extra(extra: BitArray) -> Result(#(Int, Int), Nil) {
+  find_extra_field(extra, unix_uid_gid_new_extra_id)
+  |> result.try(parse_unix_uid_gid_new)
+  |> result.lazy_or(fn() {
+    case find_extra_field(extra, unix_uid_gid_old_extra_id) {
+      Ok(<<uid:little-size(16), gid:little-size(16), _:bytes>>) ->
+        Ok(#(uid, gid))
+      _ -> Error(Nil)
+    }
+  })
 }
 
-fn find_unix_uid_gid_new(extra: BitArray) -> Option(#(Int, Int)) {
-  use body <- option_try(find_extra_field(extra, unix_uid_gid_new_extra_id))
-  parse_unix_uid_gid_new_body(body)
-}
-
-// Parse the body of a UID/GID extra (everything after the
+// Parse the body of the new UID/GID extra (everything after the
 // header_id + size pair).  Layout:
 //   1 byte version (ignored — packkit only checks the field is
 //                   well-formed, not the version)
 //   1 byte uid_size + uid_size bytes UID
 //   1 byte gid_size + gid_size bytes GID
-fn parse_unix_uid_gid_new_body(body: BitArray) -> Option(#(Int, Int)) {
-  case body {
-    <<_version, uid_size, rest:bytes>> -> parse_uid_then_gid(rest, uid_size)
-    _ -> None
+fn parse_unix_uid_gid_new(body: BitArray) -> Result(#(Int, Int), Nil) {
+  use rest <- result.try(case body {
+    <<_version, rest:bytes>> -> Ok(rest)
+    _ -> Error(Nil)
+  })
+  use #(uid, rest) <- result.try(decode_unix_uid_gid_value(rest))
+  use #(gid, _) <- result.map(decode_unix_uid_gid_value(rest))
+  #(uid, gid)
+}
+
+// Decode a little-endian unsigned integer from the head of `bytes`,
+// after the byte that holds its width.  packkit always writes width 4,
+// but other producers may use 1, 2, or 8 (the new 0x7875 form is
+// intentionally variable-width).  Widths we don't recognise return an
+// error so the caller falls back to the old form or skips the extra
+// entirely.
+fn decode_unix_uid_gid_value(bytes: BitArray) -> Result(#(Int, BitArray), Nil) {
+  case bytes {
+    <<1, value, rest:bytes>> -> Ok(#(value, rest))
+    <<2, value:little-size(16), rest:bytes>> -> Ok(#(value, rest))
+    <<4, value:little-size(32), rest:bytes>> -> Ok(#(value, rest))
+    <<8, low:little-size(32), high:little-size(32), rest:bytes>> ->
+      Ok(#(join_le64(low:, high:), rest))
+    _ -> Error(Nil)
   }
 }
 
-fn parse_uid_then_gid(rest: BitArray, uid_size: Int) -> Option(#(Int, Int)) {
-  use #(uid, after_uid) <- option_try_pair(decode_unix_uid_gid_value(
-    rest,
-    uid_size,
-  ))
-  parse_gid_field(after_uid, uid)
+/// Build a Zip64 extended-information extra-field record.  `values` are
+/// the 64-bit values whose 32-bit slot holds the 0xFFFFFFFF sentinel, in
+/// the order APPNOTE.TXT §4.5.3 prescribes: uncompressed size, compressed
+/// size, local-header offset.
+fn build_zip64_extra(values: List(Int)) -> BitArray {
+  extra_field(zip64_extra_id, bit_array.concat(list.map(values, le64)))
 }
 
-fn parse_gid_field(after_uid: BitArray, uid: Int) -> Option(#(Int, Int)) {
-  case after_uid {
-    <<gid_size, gid_rest:bytes>> -> parse_gid_value(gid_rest, gid_size, uid)
-    _ -> None
-  }
-}
-
-fn parse_gid_value(
-  gid_rest: BitArray,
-  gid_size: Int,
-  uid: Int,
-) -> Option(#(Int, Int)) {
-  use #(gid, _) <- option_try_pair(decode_unix_uid_gid_value(gid_rest, gid_size))
-  Some(#(uid, gid))
-}
-
-// Tiny `use`-style helpers so the parsers above can early-return
-// on None without an explicit nested case.  Mirrors `result.try`
-// but for `Option`-returning callees.
-fn option_try(
-  source: Result(a, b),
-  continuation: fn(a) -> Option(c),
-) -> Option(c) {
-  case source {
-    Ok(value) -> continuation(value)
-    Error(_) -> None
-  }
-}
-
-fn option_try_pair(
-  source: Option(a),
-  continuation: fn(a) -> Option(c),
-) -> Option(c) {
-  case source {
-    Some(value) -> continuation(value)
-    None -> None
-  }
-}
-
-fn find_unix_uid_gid_old(extra: BitArray) -> Option(#(Int, Int)) {
-  case find_extra_field(extra, unix_uid_gid_old_extra_id) {
-    Error(_) -> None
-    Ok(body) ->
-      case body {
-        <<uid:little-size(16), gid:little-size(16), _:bytes>> ->
-          Some(#(uid, gid))
-        _ -> None
-      }
-  }
-}
-
-// Decode a `width`-byte little-endian unsigned integer from the
-// head of `bytes`.  packkit's extras are always emitted with
-// width = 4, but other producers may use 1, 2, or 8 (the new
-// 0x7875 form is intentionally variable-width).  Widths we don't
-// recognise return None so the caller falls back to the old form
-// or skips the extra entirely.
-fn decode_unix_uid_gid_value(
-  bytes: BitArray,
-  width: Int,
-) -> Option(#(Int, BitArray)) {
-  case width, bytes {
-    1, <<value, rest:bytes>> -> Some(#(value, rest))
-    2, <<value:little-size(16), rest:bytes>> -> Some(#(value, rest))
-    4, <<value:little-size(32), rest:bytes>> -> Some(#(value, rest))
-    8, <<low:little-size(32), high:little-size(32), rest:bytes>> ->
-      Some(#(join_le64(low:, high:), rest))
-    _, _ -> None
-  }
-}
-
-/// Build a Zip64 extended-information extra-field record.  Each of
-/// `uncomp` / `comp` / `local_offset` is `Some(value)` when the
-/// corresponding 32-bit slot has been replaced with the 0xFFFFFFFF
-/// sentinel; the function packs the present values in the order
-/// APPNOTE.TXT §4.5.3 prescribes.
-fn build_zip64_extra(
-  uncomp: Option(Int),
-  comp: Option(Int),
-  local_offset: Option(Int),
-) -> BitArray {
-  let body =
-    bit_array.concat([
-      case uncomp {
-        Some(v) -> le64(v)
-        None -> <<>>
-      },
-      case comp {
-        Some(v) -> le64(v)
-        None -> <<>>
-      },
-      case local_offset {
-        Some(v) -> le64(v)
-        None -> <<>>
-      },
-    ])
-  let body_size = bit_array.byte_size(body)
-  bit_array.concat([le16(zip64_extra_id), le16(body_size), body])
+fn extra_field(id: Int, body: BitArray) -> BitArray {
+  <<id:size(16)-little, bit_array.byte_size(body):size(16)-little, body:bits>>
 }
 
 fn ensure_trailing_slash(value: String) -> String {
@@ -1027,11 +881,7 @@ fn locate_eocd(bytes: BitArray) -> Result(Int, archive.ArchiveError) {
   case size < 22 {
     True -> Error(archive.InvalidData(message: "ZIP stream too short"))
     False -> {
-      let start = case size - 22 - 65_535 < 0 {
-        True -> 0
-        False -> size - 22 - 65_535
-      }
-      scan_eocd(bytes, size - 22, start)
+      scan_eocd(bytes, size - 22, int.max(size - 22 - 65_535, 0))
     }
   }
 }
@@ -1044,13 +894,9 @@ fn scan_eocd(
   case position < floor {
     True -> Error(archive.InvalidData(message: "missing ZIP EOCD signature"))
     False ->
-      case bit_array.slice(bytes, position, 4) {
-        Ok(slice) ->
-          case read_le32(slice) {
-            Ok(value) if value == eocd_signature -> Ok(position)
-            _ -> scan_eocd(bytes, position - 1, floor)
-          }
-        Error(_) -> scan_eocd(bytes, position - 1, floor)
+      case read_le32_at(bytes, position) {
+        Ok(value) if value == eocd_signature -> Ok(position)
+        _ -> scan_eocd(bytes, position - 1, floor)
       }
   }
 }
@@ -1238,18 +1084,9 @@ fn parse_central_directory(
           offset_at_sentinel,
         ),
       )
-      let uncomp_size = case zip64_uncomp {
-        Some(v) -> v
-        None -> uncomp_size
-      }
-      let comp_size = case zip64_comp {
-        Some(v) -> v
-        None -> comp_size
-      }
-      let local_offset = case zip64_offset {
-        Some(v) -> v
-        None -> local_offset
-      }
+      let uncomp_size = option.unwrap(zip64_uncomp, uncomp_size)
+      let comp_size = option.unwrap(zip64_comp, comp_size)
+      let local_offset = option.unwrap(zip64_offset, local_offset)
 
       // Resolve the entry's mtime.  The InfoZIP Extended Timestamp
       // extra (header_id 0x5455) carries the original Unix seconds at
@@ -1263,7 +1100,7 @@ fn parse_central_directory(
       // `modified_at_unix = 0` instead of rehydrating an artificial
       // 1980-01-01 00:01:02 stamp.
       let mtime_resolved = case find_unix_ts_extra_mtime(extra_bits) {
-        Some(v) if v >= 0 -> v
+        Ok(v) if v >= 0 -> v
         _ ->
           case dos_time == default_mtime_dos && dos_date == default_mdate_dos {
             True -> 0
@@ -1279,7 +1116,7 @@ fn parse_central_directory(
       let #(owner_uid, owner_gid) = case
         find_unix_uid_gid_in_extra(extra_bits)
       {
-        Some(#(uid, gid)) if uid >= 0 && gid >= 0 -> #(uid, gid)
+        Ok(#(uid, gid)) if uid >= 0 && gid >= 0 -> #(uid, gid)
         _ -> #(0, 0)
       }
 
@@ -1303,9 +1140,7 @@ fn parse_central_directory(
 
       use <- bool.guard(
         when: !is_supported_method(method),
-        return: Error(archive.Unsupported(
-          feature: "ZIP method " <> int.to_string(method),
-        )),
+        return: unsupported_method(method),
       )
 
       use entry_value <- result.try(read_local_entry(
@@ -1343,16 +1178,7 @@ fn parse_central_directory(
       )
 
       let record_size = 46 + name_length + extra_length + comment_length
-      let next_bits = case
-        bit_array.slice(
-          bytes,
-          record_size,
-          bit_array.byte_size(bytes) - record_size,
-        )
-      {
-        Ok(value) -> value
-        Error(_) -> <<>>
-      }
+      let #(_, next_bits) = bytes.split_at(bytes, record_size)
 
       parse_central_directory(
         next_bits,
@@ -1364,6 +1190,30 @@ fn parse_central_directory(
         password,
       )
     }
+  }
+}
+
+fn unsupported_method(method: Int) -> Result(a, archive.ArchiveError) {
+  Error(archive.Unsupported(feature: "ZIP method " <> int.to_string(method)))
+}
+
+// Decompresses the body of an entry whose method is a supported one other
+// than Store.
+fn decompress_body(
+  compressed: BitArray,
+  method: Int,
+  uncomp_size: Int,
+  limits: limit.Limits,
+) -> Result(BitArray, codec.CodecError) {
+  case method {
+    m if m == method_deflate ->
+      deflate.decode_with_limits(bytes: compressed, limits: limits)
+    m if m == method_bzip2 ->
+      bzip2.decode_with_limits(bytes: compressed, limits: limits)
+    m if m == method_lzma -> decode_pkware_lzma(compressed, uncomp_size, limits)
+    m if m == method_zstd ->
+      zstd.decode_with_limits(bytes: compressed, limits: limits)
+    _ -> xz.decode_with_limits(bytes: compressed, limits: limits)
   }
 }
 
@@ -1402,9 +1252,7 @@ fn read_local_entry(
   use method <- result.try(read_le16_at(full, local_offset + 8))
   use <- bool.guard(
     when: !is_supported_method(method),
-    return: Error(archive.Unsupported(
-      feature: "ZIP method " <> int.to_string(method),
-    )),
+    return: unsupported_method(method),
   )
 
   use local_name_length <- result.try(read_le16_at(full, local_offset + 26))
@@ -1482,53 +1330,20 @@ fn read_local_entry(
   use body <- result.try(case method {
     m if m == method_store ->
       slice_or_error(body_source, data_offset, uncomp_size)
-    m if m == method_deflate -> {
-      use compressed <- result.try(slice_or_error(
-        body_source,
-        data_offset,
-        comp_size,
-      ))
-      deflate.decode_with_limits(bytes: compressed, limits: limits)
-      |> result.map_error(codec_to_archive_error(_, name))
-    }
-    m if m == method_bzip2 -> {
-      use compressed <- result.try(slice_or_error(
-        body_source,
-        data_offset,
-        comp_size,
-      ))
-      bzip2.decode_with_limits(bytes: compressed, limits: limits)
-      |> result.map_error(codec_to_archive_error(_, name))
-    }
-    m if m == method_lzma -> {
-      use compressed <- result.try(slice_or_error(
-        body_source,
-        data_offset,
-        comp_size,
-      ))
-      decode_pkware_lzma(compressed, uncomp_size, limits)
-      |> result.map_error(codec_to_archive_error(_, name))
-    }
-    m if m == method_zstd -> {
-      use compressed <- result.try(slice_or_error(
-        body_source,
-        data_offset,
-        comp_size,
-      ))
-      zstd.decode_with_limits(bytes: compressed, limits: limits)
-      |> result.map_error(codec_to_archive_error(_, name))
-    }
-    m if m == method_xz -> {
-      use compressed <- result.try(slice_or_error(
-        body_source,
-        data_offset,
-        comp_size,
-      ))
-      xz.decode_with_limits(bytes: compressed, limits: limits)
-      |> result.map_error(codec_to_archive_error(_, name))
-    }
-    other ->
-      Error(archive.Unsupported(feature: "ZIP method " <> int.to_string(other)))
+    m if m == method_winzip_aes -> unsupported_method(m)
+    m ->
+      case is_supported_method(m) {
+        True -> {
+          use compressed <- result.try(slice_or_error(
+            body_source,
+            data_offset,
+            comp_size,
+          ))
+          decompress_body(compressed, m, uncomp_size, limits)
+          |> result.map_error(codec_to_archive_error(_, name))
+        }
+        False -> unsupported_method(m)
+      }
   })
 
   // AE-2 archives zero the CRC32 because HMAC-SHA1 has already
@@ -1567,15 +1382,11 @@ fn read_local_entry(
   }
 
   case is_directory {
-    True ->
-      entry.directory_checked(path: entry.strip_trailing_slash(name))
-      |> result.map_error(entry.to_archive_error(_, name))
-      |> result.map(apply_metadata)
-    False ->
-      entry.file_checked(path: name, body: body)
-      |> result.map_error(entry.to_archive_error(_, name))
-      |> result.map(apply_metadata)
+    True -> entry.directory_checked(path: entry.strip_trailing_slash(name))
+    False -> entry.file_checked(path: name, body: body)
   }
+  |> result.map_error(entry.to_archive_error(_, name))
+  |> result.map(apply_metadata)
 }
 
 // ============================================================
@@ -1701,14 +1512,14 @@ fn resolve_pkware_decryption(
       ))
     True, Some(pwd) -> {
       use raw <- result.try(slice_or_error(full, data_offset, total_size))
-      use #(header_cipher, payload_cipher) <- result.try(split_enc_header(
-        raw,
-        total_size,
-      ))
+      use #(header_cipher, payload_cipher) <- result.try(split_enc_header(raw))
       let keys = pkware_keys_from_password(pwd)
       let #(header_plain, keys) =
         pkware_decrypt_bytes(keys, header_cipher, <<>>)
-      let check = pkware_last_byte(header_plain)
+      let check = case header_plain {
+        <<_:bytes-size(11), last>> -> last
+        _ -> 0
+      }
       let expected_check =
         int.bitwise_and(int.bitwise_shift_right(expected_crc, 24), 0xFF)
       use <- bool.guard(
@@ -1727,35 +1538,14 @@ fn resolve_pkware_decryption(
 }
 
 // Split the encrypted slice into its 12-byte header and the payload
-// that follows.  Pulled out so `resolve_pkware_decryption` doesn't
-// stack `case bit_array.slice` branches and trip the deep-nesting
-// lint.
+// that follows.
 fn split_enc_header(
   raw: BitArray,
-  total_size: Int,
 ) -> Result(#(BitArray, BitArray), archive.ArchiveError) {
-  case bit_array.slice(raw, 0, 12), bit_array.slice(raw, 12, total_size - 12) {
-    Ok(h), Ok(p) -> Ok(#(h, p))
-    Error(_), _ ->
-      Error(archive.InvalidData(
-        message: "ZIP encryption header truncated (need ≥ 12 bytes)",
-      ))
-    _, Error(_) ->
-      Error(archive.InvalidData(
-        message: "ZIP encrypted entry payload truncated",
-      ))
-  }
-}
-
-fn pkware_last_byte(bytes: BitArray) -> Int {
-  pkware_last_byte_loop(bytes, 0)
-}
-
-fn pkware_last_byte_loop(bytes: BitArray, last: Int) -> Int {
-  case bytes {
-    <<b, rest:bytes>> -> pkware_last_byte_loop(rest, b)
-    _ -> last
-  }
+  bytes.split(raw, 12)
+  |> result.replace_error(archive.InvalidData(
+    message: "ZIP encryption header truncated (need ≥ 12 bytes)",
+  ))
 }
 
 // ============================================================
@@ -1782,7 +1572,7 @@ fn pkware_last_byte_loop(bytes: BitArray, last: Int) -> Int {
 // ============================================================
 
 type AexParams {
-  AexParams(version: Int, strength: Int, real_method: Int)
+  AexParams(strength: Int, real_method: Int)
 }
 
 /// Resolve a method-99 AE-x entry to its plain compressed bytes
@@ -1876,18 +1666,8 @@ fn parse_aex_extra(
       ))
     Ok(body) ->
       case body {
-        <<
-          version:little-size(16),
-          0x41,
-          0x45,
-          strength,
-          real_method:little-size(16),
-        >> ->
-          Ok(AexParams(
-            version: version,
-            strength: strength,
-            real_method: real_method,
-          ))
+        <<_version:size(16), 0x41, 0x45, strength, real_method:little-size(16)>> ->
+          Ok(AexParams(strength:, real_method:))
         _ ->
           Error(archive.InvalidData(
             message: "ZIP AE-x 0x9901 extra is malformed for \"" <> name <> "\"",
@@ -1947,34 +1727,11 @@ fn aes_ctr_loop(
             message: "ZIP AE-x CTR block encrypt failed for \"" <> name <> "\"",
           ))
       })
-      let chunk_size = case bit_array.byte_size(ciphertext) {
-        n if n < 16 -> n
-        _ -> 16
-      }
-      use chunk <- result.try(slice_or_error(ciphertext, 0, chunk_size))
-      use keystream_chunk <- result.try(slice_or_error(keystream, 0, chunk_size))
-      let xored = xor_bit_arrays_zip(chunk, keystream_chunk, <<>>)
-      use rest <- result.try(slice_or_error(
-        ciphertext,
-        chunk_size,
-        bit_array.byte_size(ciphertext) - chunk_size,
-      ))
+      // `bytes.xor` stops at the end of a short last block.
+      let #(chunk, rest) = bytes.split_at(ciphertext, 16)
+      let xored = bytes.xor(chunk, keystream)
       aes_ctr_loop(key, rest, counter + 1, bit_array.concat([acc, xored]), name)
     }
-  }
-}
-
-fn xor_bit_arrays_zip(
-  left: BitArray,
-  right: BitArray,
-  acc: BitArray,
-) -> BitArray {
-  case left, right {
-    <<l, l_rest:bytes>>, <<r, r_rest:bytes>> -> {
-      let mixed = int.bitwise_exclusive_or(l, r)
-      xor_bit_arrays_zip(l_rest, r_rest, bit_array.concat([acc, <<mixed>>]))
-    }
-    _, _ -> acc
   }
 }
 
@@ -2028,23 +1785,13 @@ fn parse_pkware_lzma_header(
 ) -> Result(#(Int, BitArray, BitArray), codec.CodecError) {
   case compressed {
     <<_major, _minor, prop_size:little-unsigned-size(16), rest:bytes>> -> {
-      let rest_size = bit_array.byte_size(rest)
-      use <- bool.guard(
-        when: rest_size < prop_size,
-        return: Error(codec.InvalidData(
+      use #(prop_block, payload) <- result.map(
+        bytes.split(rest, prop_size)
+        |> result.replace_error(codec.InvalidData(
           message: "PKWARE LZMA wrapper truncated property block",
         )),
       )
-      let prop_slice = bit_array.slice(rest, 0, prop_size)
-      let payload_slice =
-        bit_array.slice(rest, prop_size, rest_size - prop_size)
-      case prop_slice, payload_slice {
-        Ok(prop_block), Ok(payload) -> Ok(#(prop_size, prop_block, payload))
-        _, _ ->
-          Error(codec.InvalidData(
-            message: "PKWARE LZMA wrapper slice out of range",
-          ))
-      }
+      #(prop_size, prop_block, payload)
     }
     _ -> Error(codec.InvalidData(message: "PKWARE LZMA wrapper missing header"))
   }
@@ -2182,13 +1929,6 @@ fn read_le32_at(
   }
 }
 
-fn read_le32(bytes: BitArray) -> Result(Int, archive.ArchiveError) {
-  case bytes {
-    <<value:size(32)-little>> -> Ok(value)
-    _ -> Error(archive.InvalidData(message: "short read for 32-bit value"))
-  }
-}
-
 fn read_le64_at(
   bytes: BitArray,
   offset: Int,
@@ -2238,29 +1978,17 @@ fn parse_zip64_extra(
 
 fn find_extra_field(extra: BitArray, want_id: Int) -> Result(BitArray, Nil) {
   case extra {
-    <<id:size(16)-little, size:size(16)-little, rest:bytes>> ->
-      step_extra_field(rest, size, id, want_id)
-    _ -> Error(Nil)
-  }
-}
-
-fn step_extra_field(
-  rest: BitArray,
-  size: Int,
-  id: Int,
-  want_id: Int,
-) -> Result(BitArray, Nil) {
-  use body <- result.try(case bit_array.slice(rest, 0, size) {
-    Ok(b) -> Ok(b)
-    _ -> Error(Nil)
-  })
-  case id == want_id {
-    True -> Ok(body)
-    False ->
-      case bit_array.slice(rest, size, bit_array.byte_size(rest) - size) {
-        Ok(after) -> find_extra_field(after, want_id)
-        _ -> Error(Nil)
+    <<
+      id:size(16)-little,
+      size:size(16)-little,
+      body:bytes-size(size),
+      after:bytes,
+    >> ->
+      case id == want_id {
+        True -> Ok(body)
+        False -> find_extra_field(after, want_id)
       }
+    _ -> Error(Nil)
   }
 }
 

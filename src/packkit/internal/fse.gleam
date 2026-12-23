@@ -10,6 +10,7 @@
 
 import gleam/dict
 import gleam/int
+import gleam/list
 import gleam/result
 
 /// Predefined Literals_Length distribution at accuracy_log 6.
@@ -71,7 +72,7 @@ pub fn build_state_table(
   accuracy_log: Int,
 ) -> dict.Dict(Int, StateEntry) {
   let table_size = int.bitwise_shift_left(1, accuracy_log)
-  let position_dict = assign_positions(normalized, accuracy_log, table_size)
+  let position_dict = assign_positions(normalized, table_size)
   let symbol_counts = real_counts(normalized, dict.new(), 0)
   // symbol_next[s] starts at the symbol's count (per zstd reference).
   // As we walk cells in order, each occurrence consumes one increment
@@ -109,7 +110,6 @@ fn real_counts(
 /// Less-probable symbols (`-1`) occupy the high cells in reverse.
 fn assign_positions(
   normalized: List(Int),
-  _accuracy_log: Int,
   table_size: Int,
 ) -> dict.Dict(Int, Int) {
   let mask = table_size - 1
@@ -312,6 +312,48 @@ pub fn predefined_offset_table() -> dict.Dict(Int, StateEntry) {
   build_state_table(predefined_offset(), predefined_offset_log())
 }
 
+// -- distribution header helpers ----------------------------------------
+
+/// Splits the bits of one distribution count: values below the short-form
+/// limit take one bit less. Returns the count and the bits it used.
+pub fn split_distribution_count(
+  value: Int,
+  threshold: Int,
+  remaining: Int,
+  bit_count: Int,
+) -> #(Int, Int) {
+  let max_val = 2 * threshold - 1 - remaining
+  case int.bitwise_and(value, threshold - 1) < max_val {
+    True -> #(int.bitwise_and(value, threshold - 1), bit_count - 1)
+    False -> {
+      let raw = int.bitwise_and(value, 2 * threshold - 1)
+      let adjusted = case raw >= threshold {
+        True -> raw - max_val
+        False -> raw
+      }
+      #(adjusted, bit_count)
+    }
+  }
+}
+
+/// Halves `threshold` and takes a bit off `bit_count` until `threshold` is
+/// not above `remaining`.
+pub fn shrink_threshold(
+  threshold: Int,
+  bit_count: Int,
+  remaining: Int,
+) -> #(Int, Int) {
+  case remaining >= threshold || threshold <= 1 {
+    True -> #(threshold, bit_count)
+    False -> shrink_threshold(threshold / 2, bit_count - 1, remaining)
+  }
+}
+
+/// Pads `counts` with zeros at the end up to `target` counts.
+pub fn pad_distribution(counts: List(Int), target: Int) -> List(Int) {
+  list.append(counts, list.repeat(0, target - list.length(counts)))
+}
+
 // -- backward bit reader ------------------------------------------------
 
 /// Bit reader that consumes the FSE / Huffman bitstream from its end,
@@ -437,8 +479,6 @@ fn bytes_to_reverse_list(bytes: BitArray, acc: List(Int)) -> List(Int) {
     _ -> acc
   }
 }
-
-// -- state-driven decode helper ----------------------------------------
 
 // -- zstd sequence code tables -----------------------------------------
 

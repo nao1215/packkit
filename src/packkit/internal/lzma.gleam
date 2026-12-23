@@ -17,6 +17,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import packkit/codec
 import packkit/internal/bytes
+import packkit/internal/fse
 import packkit/internal/lz77
 
 const num_bit_model_total_bits: Int = 11
@@ -354,7 +355,11 @@ fn nth_back(values: List(Int), n: Int) -> Result(Int, Nil) {
 }
 
 fn advance_state_literal(decoder: Decoder) -> Decoder {
-  let new_state = case decoder.state {
+  Decoder(..decoder, state: literal_next(decoder.state))
+}
+
+fn literal_next(state: Int) -> Int {
+  case state {
     0 -> 0
     1 -> 0
     2 -> 0
@@ -368,7 +373,6 @@ fn advance_state_literal(decoder: Decoder) -> Decoder {
     10 -> 4
     _ -> 5
   }
-  Decoder(..decoder, state: new_state)
 }
 
 // -- match --------------------------------------------------------------
@@ -834,17 +838,10 @@ fn read_u32_be(bytes: BitArray) -> Result(#(Int, BitArray), codec.CodecError) {
   }
 }
 
-// -- LZMA1 literal-only encoder ----------------------------------------
+// -- LZMA1 range coder and literals for the encoder ----------------------
 //
-// The encoder is a mirror of the decoder's range coder and literal
-// path: every input byte is emitted as an LZMA literal (no LZ77 match
-// search), which produces a stream that any conforming LZMA1 decoder
-// accepts.  The compression ratio is roughly 1.125x (8 bits of literal
-// + 1 is_match bit per input byte before adaptive probability
-// updates kick in), but the encoder is small enough to be obviously
-// correct and unblocks the ZIP method-14 and 7z encoders that wrap an
-// LZMA1 byte stream.  A future revision can plug in a hash-chain
-// match finder without changing this surface.
+// The range coder and literal path mirror the decoder's.
+// `encode_with_lz77` below drives them.
 
 const range_init: Int = 0xFFFFFFFF
 
@@ -871,8 +868,6 @@ type Encoder {
     rep3: Int,
     props: Properties,
     probs: dict.Dict(Int, Int),
-    output_rev: List(Int),
-    output_len: Int,
     out_bytes_rev: List(Int),
   )
 }
@@ -890,8 +885,6 @@ fn new_encoder(props: Properties) -> Encoder {
     rep3: 0,
     props: props,
     probs: dict.new(),
-    output_rev: [],
-    output_len: 0,
     out_bytes_rev: [],
   )
 }
@@ -911,23 +904,6 @@ fn encode_literal_bits(
       let encoder = encode_bit(encoder, prob_key(t_literal, base + symbol), bit)
       encode_literal_bits(encoder, base, symbol * 2 + bit, byte, remaining - 1)
     }
-  }
-}
-
-fn literal_state_after(state: Int) -> Int {
-  case state {
-    0 -> 0
-    1 -> 0
-    2 -> 0
-    3 -> 0
-    4 -> 1
-    5 -> 2
-    6 -> 3
-    7 -> 4
-    8 -> 5
-    9 -> 6
-    10 -> 4
-    _ -> 5
   }
 }
 
@@ -1127,10 +1103,7 @@ fn lz77_main_loop(
                   lz77_main_loop(bytes, pos + 1, size, encoder, hashes)
                 }
                 False -> {
-                  let cap = case size - pos < lzma_lz77_max_match {
-                    True -> size - pos
-                    False -> lzma_lz77_max_match
-                  }
+                  let cap = int.min(size - pos, lzma_lz77_max_match)
                   let m_len = lz77.match_length(bytes, prev, pos, cap, 0)
                   case m_len >= lzma_lz77_min_match {
                     True -> {
@@ -1171,7 +1144,7 @@ fn lz77_main_loop(
 // win over emitting a literal.  rep0/rep1/rep2/rep3 are *not*
 // rotated by short-rep (the decoder leaves the rep ring untouched on
 // the short-rep branch), so this only changes the encoder state via
-// `lzma_short_rep_next_state` and the output length.
+// `short_rep_next` and the output length.
 fn emit_lzma_literal_or_short_rep(
   encoder: Encoder,
   bytes: BitArray,
@@ -1203,18 +1176,7 @@ fn emit_lzma_short_rep(encoder: Encoder, pos_state: Int) -> Encoder {
       prob_key(t_is_rep0_long, encoder.state * num_pos_states_max + pos_state),
       0,
     )
-  Encoder(
-    ..encoder,
-    state: lzma_short_rep_next_state(encoder.state),
-    output_len: encoder.output_len + 1,
-  )
-}
-
-fn lzma_short_rep_next_state(state: Int) -> Int {
-  case state < 7 {
-    True -> 9
-    False -> 11
-  }
+  Encoder(..encoder, state: short_rep_next(encoder.state))
 }
 
 fn emit_lzma_literal(
@@ -1249,22 +1211,10 @@ fn emit_lzma_literal(
       // `rep0 + 1` so the decoder's matched-literal state machine
       // sees the same context.
       let match_byte = lz77.byte_at(bytes, pos - encoder.rep0 - 1)
-      encode_matched_literal_bits(
-        encoder,
-        prob_base,
-        1,
-        byte,
-        match_byte,
-        True,
-        8,
-      )
+      encode_matched_literal_bits(encoder, prob_base, 1, byte, match_byte, 8)
     }
   }
-  Encoder(
-    ..encoder,
-    state: literal_state_after(encoder.state),
-    output_len: encoder.output_len + 1,
-  )
+  Encoder(..encoder, state: literal_next(encoder.state))
 }
 
 fn encode_matched_literal_bits(
@@ -1273,7 +1223,6 @@ fn encode_matched_literal_bits(
   symbol: Int,
   byte: Int,
   match_byte: Int,
-  matched: Bool,
   remaining: Int,
 ) -> Encoder {
   case remaining {
@@ -1281,36 +1230,24 @@ fn encode_matched_literal_bits(
     _ -> {
       let bit_pos = remaining - 1
       let bit = int.bitwise_and(int.bitwise_shift_right(byte, bit_pos), 1)
-      case matched {
-        True -> {
-          let match_bit =
-            int.bitwise_and(int.bitwise_shift_right(match_byte, bit_pos), 1)
-          let prob_offset = 0x100 + match_bit * 0x100 + symbol
-          let encoder =
-            encode_bit(encoder, prob_key(t_literal, base + prob_offset), bit)
+      let match_bit =
+        int.bitwise_and(int.bitwise_shift_right(match_byte, bit_pos), 1)
+      let prob_offset = 0x100 + match_bit * 0x100 + symbol
+      let encoder =
+        encode_bit(encoder, prob_key(t_literal, base + prob_offset), bit)
+      let symbol = symbol * 2 + bit
+      case bit == match_bit {
+        True ->
           encode_matched_literal_bits(
             encoder,
             base,
-            symbol * 2 + bit,
+            symbol,
             byte,
             match_byte,
-            bit == match_bit,
-            remaining - 1,
+            bit_pos,
           )
-        }
-        False -> {
-          let encoder =
-            encode_bit(encoder, prob_key(t_literal, base + symbol), bit)
-          encode_matched_literal_bits(
-            encoder,
-            base,
-            symbol * 2 + bit,
-            byte,
-            match_byte,
-            False,
-            remaining - 1,
-          )
-        }
+        // The first mismatch ends the matched contexts.
+        False -> encode_literal_bits(encoder, base, symbol, byte, bit_pos)
       }
     }
   }
@@ -1341,11 +1278,11 @@ fn emit_lzma_match(
 }
 
 fn which_rep_slot(encoder: Encoder, distance_value: Int) -> Option(Int) {
-  case True {
-    _ if distance_value == encoder.rep0 -> Some(0)
-    _ if distance_value == encoder.rep1 -> Some(1)
-    _ if distance_value == encoder.rep2 -> Some(2)
-    _ if distance_value == encoder.rep3 -> Some(3)
+  case distance_value {
+    d if d == encoder.rep0 -> Some(0)
+    d if d == encoder.rep1 -> Some(1)
+    d if d == encoder.rep2 -> Some(2)
+    d if d == encoder.rep3 -> Some(3)
     _ -> None
   }
 }
@@ -1371,12 +1308,11 @@ fn emit_lzma_new_distance_match(
   let encoder = encode_lzma_distance(encoder, distance_value, length)
   Encoder(
     ..encoder,
-    state: lzma_match_next_state(encoder.state),
+    state: match_next(encoder.state),
     rep3: encoder.rep2,
     rep2: encoder.rep1,
     rep1: encoder.rep0,
     rep0: distance_value,
-    output_len: encoder.output_len + length,
   )
 }
 
@@ -1435,27 +1371,12 @@ fn emit_lzma_rep_match(
   }
   Encoder(
     ..encoder,
-    state: lzma_rep_next_state(encoder.state),
+    state: rep_next(encoder.state),
     rep0: new_rep0,
     rep1: new_rep1,
     rep2: new_rep2,
     rep3: new_rep3,
-    output_len: encoder.output_len + length,
   )
-}
-
-fn lzma_rep_next_state(state: Int) -> Int {
-  case state < 7 {
-    True -> 8
-    False -> 11
-  }
-}
-
-fn lzma_match_next_state(state: Int) -> Int {
-  case state < 7 {
-    True -> 7
-    False -> 10
-  }
 }
 
 fn encode_lzma_length(
@@ -1563,22 +1484,11 @@ fn compute_pos_slot(distance: Int) -> Int {
   case distance < 4 {
     True -> distance
     False -> {
-      let high_bit = high_bit_pos(distance)
+      let high_bit = fse.high_bit_position(distance)
       let next_bit =
         int.bitwise_and(int.bitwise_shift_right(distance, high_bit - 1), 1)
       high_bit * 2 + next_bit
     }
-  }
-}
-
-fn high_bit_pos(value: Int) -> Int {
-  high_bit_pos_loop(value, 0)
-}
-
-fn high_bit_pos_loop(value: Int, pos: Int) -> Int {
-  case value <= 1 {
-    True -> pos
-    False -> high_bit_pos_loop(int.bitwise_shift_right(value, 1), pos + 1)
   }
 }
 
@@ -1655,22 +1565,14 @@ fn encode_reverse_bit_tree_loop(
   }
 }
 
-fn encode_direct_bits(encoder: Encoder, value: Int, num_bits: Int) -> Encoder {
-  encode_direct_bits_loop(encoder, value, num_bits)
-}
-
-fn encode_direct_bits_loop(
-  encoder: Encoder,
-  value: Int,
-  remaining: Int,
-) -> Encoder {
+fn encode_direct_bits(encoder: Encoder, value: Int, remaining: Int) -> Encoder {
   case remaining {
     0 -> encoder
     _ -> {
       let bit_pos = remaining - 1
       let bit = int.bitwise_and(int.bitwise_shift_right(value, bit_pos), 1)
       let encoder = encode_direct_bit(encoder, bit)
-      encode_direct_bits_loop(encoder, value, remaining - 1)
+      encode_direct_bits(encoder, value, remaining - 1)
     }
   }
 }

@@ -1,9 +1,12 @@
 import gleam/bit_array
 import gleam/int
+import gleam/list
 import gleam/string
 import gleeunit/should
 import packkit
 import packkit/codec
+import packkit/fixture
+import packkit/internal/bytes
 import packkit/internal/zstd
 
 pub fn frame_header_fcs_one_byte_test() -> Nil {
@@ -638,4 +641,35 @@ pub fn decode_real_zstd_huffman_literals_fixture_test() -> Nil {
   let assert Ok(plain) = packkit.decompress(fixture, with: codec.Zstd)
   plain
   |> should.equal(expected)
+}
+
+pub fn literals_without_matches_use_one_huffman_stream_test() -> Nil {
+  let payload = fixture.no_matches(alphabet: 5, count: 120)
+  let assert Ok(encoded) = packkit.compress(payload, with: codec.Zstd)
+  assert bit_array.byte_size(encoded) < 80
+  assert packkit.decompress(encoded, with: codec.Zstd) == Ok(payload)
+}
+
+pub fn literals_without_matches_use_four_huffman_streams_test() -> Nil {
+  let payload = fixture.no_matches(alphabet: 13, count: 2100)
+  let assert Ok(encoded) = packkit.compress(payload, with: codec.Zstd)
+  assert bit_array.byte_size(encoded) < 1400
+  assert packkit.decompress(encoded, with: codec.Zstd) == Ok(payload)
+}
+
+/// Bytes above 127 need more weights than the direct form of the tree
+/// description holds, so it is FSE-compressed. The last two payloads have an
+/// even and an odd number of weights that end in different values.
+pub fn literals_with_high_bytes_use_an_fse_coded_tree_test() -> Nil {
+  let small = fixture.no_matches(alphabet: 13, count: 1000)
+  list.each([#(19, 10), #(1, 120), #(1, 121)], fn(spread) {
+    let #(factor, offset) = spread
+    let payload =
+      bytes.to_list(small)
+      |> list.map(fn(byte) { byte * factor + offset })
+      |> bytes.from_list
+    let assert Ok(encoded) = packkit.compress(payload, with: codec.Zstd)
+    assert bit_array.byte_size(encoded) < 700
+    assert packkit.decompress(encoded, with: codec.Zstd) == Ok(payload)
+  })
 }
