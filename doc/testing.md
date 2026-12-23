@@ -67,14 +67,14 @@ The tests must pick the same inputs on every run, or the gate fails on code that
 | `packkit/internal/lz4` | 27 | 21 | 0 | 56.3% |
 | `packkit/internal/lz77` | 30 | 18 | 0 | 62.5% |
 | `packkit/internal/lzma` | 179 | 46 | 3 | 79.8% |
-| `packkit/internal/lzw` | 33 | 29 | 0 | 53.2% |
+| `packkit/internal/lzw` | 32 | 29 | 0 | 52.5% |
 | `packkit/internal/snappy` | 21 | 41 | 0 | 33.9% |
 | `packkit/internal/tar` | 34 | 22 | 0 | 60.7% |
 | `packkit/internal/xxh32` | 10 | 0 | 0 | 100.0% |
 | `packkit/internal/xz` | 67 | 19 | 0 | 77.9% |
 | `packkit/internal/zlib` | 9 | 0 | 0 | 100.0% |
-| `packkit/internal/zstd` | 171 | 118 | 0 | 59.2% |
+| `packkit/internal/zstd` | 170 | 119 | 0 | 58.8% |
 | `packkit/seven_z` | 149 | 89 | 0 | 62.6% |
 | `packkit/zip` | 103 | 141 | 0 | 42.2% |
-| all | 1837 | 941 | 4 | 66.2% |
+| all | 1835 | 942 | 4 | 66.1% |
 <!-- mutation:end -->
