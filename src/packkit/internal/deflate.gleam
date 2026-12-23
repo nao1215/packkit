@@ -947,19 +947,13 @@ fn distance_code(distance: Int) -> #(Int, Int, Int) {
   }
 }
 
-fn fixed_literal_code(symbol: Int) -> #(Int, Int) {
-  case symbol {
-    s if s >= 0 && s <= 143 -> #(48 + s, 8)
-    s if s >= 144 && s <= 255 -> #(400 + { s - 144 }, 9)
-    s if s >= 256 && s <= 279 -> #(s - 256, 7)
-    s if s >= 280 && s <= 287 -> #(192 + { s - 280 }, 8)
-    _ -> #(0, 8)
-  }
-}
-
 fn write_fixed_literal_code(writer: Writer, symbol: Int) -> Writer {
-  let #(code, length) = fixed_literal_code(symbol)
-  write_huffman_code(writer, code, length)
+  case symbol {
+    s if s <= 143 -> write_huffman_code(writer, 48 + s, 8)
+    s if s <= 255 -> write_huffman_code(writer, 400 + { s - 144 }, 9)
+    s if s <= 279 -> write_huffman_code(writer, s - 256, 7)
+    s -> write_huffman_code(writer, 192 + { s - 280 }, 8)
+  }
 }
 
 fn write_fixed_distance_code(writer: Writer, symbol: Int) -> Writer {
