@@ -88,3 +88,12 @@ pub fn lz77_finds_the_matches_in_word_text_test() -> Nil {
   packkit.decompress(encoded, with: codec.Brotli)
   |> should.equal(Ok(payload))
 }
+
+/// No string of four bytes repeats, so only the literals-only metablock
+/// can make the payload smaller.
+pub fn skewed_literals_without_matches_get_smaller_test() -> Nil {
+  let payload = fixture.no_matches(alphabet: 13, count: 1000)
+  let assert Ok(encoded) = packkit.compress(payload, with: codec.Brotli)
+  assert bit_array.byte_size(encoded) < 700
+  assert packkit.decompress(encoded, with: codec.Brotli) == Ok(payload)
+}

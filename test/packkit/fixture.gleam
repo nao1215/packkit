@@ -117,3 +117,27 @@ fn words_loop(seed: Int, count: Int, acc: BitArray) -> BitArray {
     }
   }
 }
+
+/// `count` bytes from 0 up to but not including `alphabet`, which is 5 or
+/// 13, in an order that repeats no string of three bytes within the first
+/// `alphabet`^3 - 1. Only an entropy code makes them smaller.
+pub fn no_matches(alphabet alphabet: Int, count count: Int) -> BitArray {
+  no_matches_loop(alphabet, count, #(0, 0, 1), <<>>)
+}
+
+// A linear recurrence with the longest possible period.
+fn no_matches_loop(
+  alphabet: Int,
+  count: Int,
+  last: #(Int, Int, Int),
+  acc: BitArray,
+) -> BitArray {
+  case count {
+    0 -> acc
+    _ -> {
+      let #(a, b, c) = last
+      let next = { 2 * a + c } % alphabet
+      no_matches_loop(alphabet, count - 1, #(b, c, next), <<acc:bits, next>>)
+    }
+  }
+}

@@ -1,3 +1,4 @@
+import gleam/bit_array
 import gleam/list
 import gleam/option.{Some}
 import gleeunit/should
@@ -118,4 +119,15 @@ pub fn encode_keeps_only_permission_bits_of_mode_test() -> Nil {
   let assert [restored] = decoded.entries
   restored.mode
   |> should.equal(0o644)
+}
+
+pub fn names_and_bodies_of_every_alignment_round_trip_test() -> Nil {
+  let entries =
+    list.map(["a", "bc", "def", "ghij", "klmno"], fn(name) {
+      fixture.file(path: name, body: bit_array.from_string(name))
+    })
+  let original =
+    archive.Archive(format: archive.Cpio, entries:, comment: option.None)
+  let assert Ok(bytes) = packkit.write(original)
+  assert packkit.read(bytes, format: archive.Cpio) == Ok(original)
 }
