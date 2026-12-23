@@ -367,7 +367,7 @@ fn decode_block(
         Error(_) ->
           Error(codec.InvalidData(message: "truncated xz block header"))
         Ok(header_chunk) -> {
-          use #(_flags, comp_size, uncomp_size, filters, _padding) <- result.try(
+          use #(comp_size, uncomp_size, filters) <- result.try(
             parse_block_header(header_chunk, header_size),
           )
           // Multi-filter chains are supported when:
@@ -475,7 +475,7 @@ fn parse_block_header(
   header: BitArray,
   size: Int,
 ) -> Result(
-  #(Int, SizeField, UncompressedField, List(#(Int, Int)), BitArray),
+  #(SizeField, UncompressedField, List(#(Int, Int))),
   codec.CodecError,
 ) {
   // header[0] is size byte, header[size-4..size-1] is CRC32 over header[0..size-5]
@@ -529,8 +529,8 @@ fn parse_block_header(
         }
         False -> Ok(#(UncompressedUnknown, rest))
       })
-      use #(filters, rest) <- result.try(parse_filters(rest, filter_count, []))
-      Ok(#(flags, comp_size, uncomp_size, filters, rest))
+      use filters <- result.map(parse_filters(rest, filter_count, []))
+      #(comp_size, uncomp_size, filters)
     }
     _ -> Error(codec.InvalidData(message: "xz block header missing flags"))
   }
@@ -540,9 +540,9 @@ fn parse_filters(
   bytes: BitArray,
   remaining: Int,
   acc: List(#(Int, Int)),
-) -> Result(#(List(#(Int, Int)), BitArray), codec.CodecError) {
+) -> Result(List(#(Int, Int)), codec.CodecError) {
   case remaining {
-    0 -> Ok(#(list.reverse(acc), bytes))
+    0 -> Ok(list.reverse(acc))
     _ -> {
       use #(filter_id, bytes) <- result.try(read_varint(bytes))
       use #(props_size, bytes) <- result.try(read_varint(bytes))

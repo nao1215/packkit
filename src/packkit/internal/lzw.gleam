@@ -30,37 +30,20 @@ const max_bits_max: Int = 16
 
 const clear_code: Int = 256
 
-const default_max_bits: Int = 16
+// The first code after `clear_code`, where the table starts in block mode.
+const first_free_code: Int = 257
+
+const block_mode_flag: Int = 0x80
 
 /// Encode `bytes` as a `.Z` stream using the default 16-bit
 /// block-mode encoder.
 pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
-  encode_with_options(
-    bytes: bytes,
-    max_bits: default_max_bits,
-    block_mode: True,
-  )
-}
-
-/// Encode `bytes` as a `.Z` stream with explicit options.
-fn encode_with_options(
-  bytes bytes: BitArray,
-  max_bits max_bits: Int,
-  block_mode block_mode: Bool,
-) -> Result(BitArray, codec.CodecError) {
-  use <- bool.guard(
-    when: max_bits < init_bits || max_bits > max_bits_max,
-    return: Error(codec.InvalidData(
-      message: "lzw max_bits out of range (9..16)",
-    )),
-  )
-  let header = build_header(max_bits, block_mode)
-  let first_free = case block_mode {
-    True -> 257
-    False -> 256
-  }
-  let payload = encode_payload(bytes, max_bits, block_mode, first_free)
-  Ok(bit_array.concat([header, payload]))
+  let header = <<
+    magic_byte_1,
+    magic_byte_2,
+    int.bitwise_or(max_bits_max, block_mode_flag),
+  >>
+  Ok(bit_array.concat([header, encode_payload(bytes)]))
 }
 
 /// Decode a `.Z` stream using explicit `Limits`.
@@ -73,7 +56,7 @@ pub fn decode_with_limits(
   case bytes {
     <<m1, m2, flag, rest:bytes>> if m1 == magic_byte_1 && m2 == magic_byte_2 -> {
       let max_bits = int.bitwise_and(flag, 0x1F)
-      let block_mode = int.bitwise_and(flag, 0x80) != 0
+      let block_mode = int.bitwise_and(flag, block_mode_flag) != 0
       use <- bool.guard(
         when: max_bits < init_bits || max_bits > max_bits_max,
         return: Error(codec.InvalidData(
@@ -86,14 +69,6 @@ pub fn decode_with_limits(
   }
 }
 
-fn build_header(max_bits: Int, block_mode: Bool) -> BitArray {
-  let flag = case block_mode {
-    True -> int.bitwise_or(max_bits, 0x80)
-    False -> max_bits
-  }
-  <<magic_byte_1, magic_byte_2, flag>>
-}
-
 // -- encoder -------------------------------------------------------------
 
 type EncodeState {
@@ -103,40 +78,26 @@ type EncodeState {
     free_ent: Int,
     n_bits: Int,
     max_code: Int,
-    codes_at_width: Int,
-    max_bits: Int,
-    block_mode: Bool,
     writer: Writer,
-    first_free: Int,
   )
 }
 
-fn encode_payload(
-  bytes: BitArray,
-  max_bits: Int,
-  block_mode: Bool,
-  first_free: Int,
-) -> BitArray {
+fn encode_payload(bytes: BitArray) -> BitArray {
   case bytes {
     <<first, rest:bytes>> -> {
       let state =
         EncodeState(
           table: dict.new(),
           prefix: first,
-          free_ent: first_free,
+          free_ent: first_free_code,
           n_bits: init_bits,
-          max_code: max_code_for(init_bits, max_bits),
-          codes_at_width: 0,
-          max_bits: max_bits,
-          block_mode: block_mode,
+          max_code: max_code_for(init_bits, max_bits_max),
           writer: new_writer(),
-          first_free: first_free,
         )
       let state = encode_loop(rest, state)
-      let writer = write_code_with_padding(state, state.prefix)
-      flush_writer(writer)
+      flush_writer(write_bits(state.writer, state.prefix, state.n_bits))
     }
-    _ -> flush_writer(new_writer())
+    _ -> <<>>
   }
 }
 
@@ -147,30 +108,19 @@ fn encode_loop(input: BitArray, state: EncodeState) -> EncodeState {
       case dict.get(state.table, key) {
         Ok(code) -> encode_loop(rest, EncodeState(..state, prefix: code))
         Error(_) -> {
-          let writer = write_code_with_padding(state, state.prefix)
-          let next_state = case state.free_ent <= max_max_code(state.max_bits) {
-            True -> {
-              let table = dict.insert(state.table, key, state.free_ent)
+          let writer = write_bits(state.writer, state.prefix, state.n_bits)
+          let next_state = case state.free_ent <= max_max_code(max_bits_max) {
+            True ->
               promote_width(
                 EncodeState(
                   ..state,
-                  table: table,
+                  table: dict.insert(state.table, key, state.free_ent),
                   free_ent: state.free_ent + 1,
                   writer: writer,
-                  codes_at_width: state.codes_at_width + 1,
                   prefix: byte,
                 ),
               )
-            }
-            False ->
-              maybe_emit_clear(
-                EncodeState(
-                  ..state,
-                  writer: writer,
-                  codes_at_width: state.codes_at_width + 1,
-                  prefix: byte,
-                ),
-              )
+            False -> emit_clear(EncodeState(..state, writer:, prefix: byte))
           }
           encode_loop(rest, next_state)
         }
@@ -207,43 +157,31 @@ fn max_max_code(max_bits: Int) -> Int {
 }
 
 fn promote_width(state: EncodeState) -> EncodeState {
-  case state.free_ent > state.max_code && state.n_bits < state.max_bits {
+  case state.free_ent > state.max_code && state.n_bits < max_bits_max {
     True -> {
-      let writer = pad_writer_to_block(state.writer, state.n_bits)
       let new_n_bits = state.n_bits + 1
       EncodeState(
         ..state,
-        writer: writer,
+        writer: pad_writer_to_block(state.writer, state.n_bits),
         n_bits: new_n_bits,
-        max_code: max_code_for(new_n_bits, state.max_bits),
-        codes_at_width: 0,
+        max_code: max_code_for(new_n_bits, max_bits_max),
       )
     }
     False -> state
   }
 }
 
-fn maybe_emit_clear(state: EncodeState) -> EncodeState {
-  case state.block_mode && state.free_ent > max_max_code(state.max_bits) {
-    True -> {
-      let writer = write_code(state.writer, clear_code, state.n_bits)
-      let writer = pad_writer_to_block(writer, state.n_bits)
-      EncodeState(
-        ..state,
-        writer: writer,
-        free_ent: state.first_free,
-        n_bits: init_bits,
-        max_code: max_code_for(init_bits, state.max_bits),
-        codes_at_width: 0,
-        table: dict.new(),
-      )
-    }
-    False -> state
-  }
-}
-
-fn write_code_with_padding(state: EncodeState, code: Int) -> Writer {
-  write_code(state.writer, code, state.n_bits)
+// Writes the clear code once the table is full and starts a new table.
+fn emit_clear(state: EncodeState) -> EncodeState {
+  let writer = write_bits(state.writer, clear_code, state.n_bits)
+  EncodeState(
+    ..state,
+    writer: pad_writer_to_block(writer, state.n_bits),
+    free_ent: first_free_code,
+    n_bits: init_bits,
+    max_code: max_code_for(init_bits, max_bits_max),
+    table: dict.new(),
+  )
 }
 
 fn pad_writer_to_block(writer: Writer, n_bits: Int) -> Writer {
@@ -512,10 +450,6 @@ type Writer {
 
 fn new_writer() -> Writer {
   Writer(bytes_rev: [], buffer: 0, bits: 0, bits_written: 0)
-}
-
-fn write_code(writer: Writer, code: Int, n_bits: Int) -> Writer {
-  write_bits(writer, code, n_bits)
 }
 
 fn write_bits(writer: Writer, value: Int, count: Int) -> Writer {

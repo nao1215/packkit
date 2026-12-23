@@ -142,20 +142,14 @@ fn decode_blocks_with_remainder(
     h, l if h == eos_magic_high && l == eos_magic_low -> {
       use #(stream_crc, reader) <- result.try(read_bits(reader, 32))
       case stream_crc == combined_crc {
-        True -> Ok(#(output, byte_aligned_remainder(reader)))
+        // Streams are padded to a byte boundary, so the bits still in the
+        // buffer are padding and the next stream starts at `source`.
+        True -> Ok(#(output, reader.source))
         False -> Error(codec.InvalidData(message: "bzip2 stream CRC mismatch"))
       }
     }
     _, _ -> Error(codec.InvalidData(message: "unexpected bzip2 block marker"))
   }
-}
-
-/// Recover the byte-aligned tail of the bit reader so the caller can
-/// look for another stream's `"BZh"` magic.  bzip2 streams pad to
-/// the next byte boundary after the stream CRC, so any partial bits
-/// still sitting in `reader.buffer` are padding and we discard them.
-fn byte_aligned_remainder(reader: Reader) -> BitArray {
-  reader.source
 }
 
 fn combine_block_crc(combined: Int, block_crc: Int) -> Int {
@@ -1757,16 +1751,12 @@ fn emit_bitmap_for_group(
   }
 }
 
-fn emit_selectors(writer: Writer, num_groups: Int) -> Writer {
-  // All-zero selector list: every group picks table 0, encoded as a
-  // single 0 bit (unary 0).
-  emit_selectors_loop(writer, num_groups)
-}
-
-fn emit_selectors_loop(writer: Writer, remaining: Int) -> Writer {
+// All-zero selector list: every group picks table 0, encoded as a
+// single 0 bit (unary 0).
+fn emit_selectors(writer: Writer, remaining: Int) -> Writer {
   case remaining {
     0 -> writer
-    _ -> emit_selectors_loop(write_bits_msb(writer, 0, 1), remaining - 1)
+    _ -> emit_selectors(write_bits_msb(writer, 0, 1), remaining - 1)
   }
 }
 

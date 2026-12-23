@@ -164,7 +164,7 @@ fn try_emit_compressed_literals(
   // Huffman space to be exhausted exactly (Kraft equality).  Bail to
   // the uncompressed fallback if either invariant is violated.
   let max_len_ok = list.fold(lengths, 0, int.max) <= 15
-  let kraft_ok = kraft_slot_total(lengths, 32_768, 15) == 32_768
+  let kraft_ok = kraft_slot_total(lengths, 0) == 32_768
   case max_len_ok && kraft_ok {
     False -> None
     True -> {
@@ -178,19 +178,15 @@ fn try_emit_compressed_literals(
   }
 }
 
-// Sum the Kraft slot contribution `2^(scale - len)` of every non-zero
-// length in the list.  For a valid Huffman code at `max_len = 15`
-// this returns exactly `2^15 = 32_768`.
-fn kraft_slot_total(lengths: List(Int), _scale: Int, _max_len: Int) -> Int {
-  kraft_slot_loop(lengths, 0)
-}
-
-fn kraft_slot_loop(lengths: List(Int), acc: Int) -> Int {
+// Sum the Kraft slot contribution `2^(15 - len)` of every non-zero
+// length in the list.  A complete Huffman code adds up to exactly
+// `2^15 = 32_768`.
+fn kraft_slot_total(lengths: List(Int), acc: Int) -> Int {
   case lengths {
     [] -> acc
-    [0, ..rest] -> kraft_slot_loop(rest, acc)
+    [0, ..rest] -> kraft_slot_total(rest, acc)
     [len, ..rest] ->
-      kraft_slot_loop(rest, acc + int.bitwise_shift_right(32_768, len))
+      kraft_slot_total(rest, acc + int.bitwise_shift_right(32_768, len))
   }
 }
 
@@ -236,7 +232,7 @@ fn emit_compressed_literals_metablock(
 
   // HTREEL: complex-form Huffman descriptor for the 256-symbol
   // literal alphabet.
-  let writer = emit_complex_huffman_descriptor(writer, literal_lengths, 256)
+  let writer = emit_complex_huffman_descriptor(writer, literal_lengths)
 
   // HTREEI: simple-form, 1 symbol from the 704-symbol IC alphabet.
   // We pick the symbol that encodes (insert_code, copy_code=0) for
@@ -456,7 +452,6 @@ fn emit_simple_huffman_descriptor(
 fn emit_complex_huffman_descriptor(
   writer: BitWriter,
   lengths: List(Int),
-  _alphabet_size: Int,
 ) -> BitWriter {
   // Compose the RLE sequence of CL symbols (each in 0..17) plus
   // any extra-bit pairs (for symbols 16 / 17).  Also tally how
@@ -1265,8 +1260,7 @@ fn alphabet_valid(lengths: List(Int)) -> Bool {
   // the Kraft-equality check (decoder's
   // `validate_symbol_lengths` / `read_symbol_code_lengths` both
   // require it).
-  list.fold(lengths, 0, int.max) <= 15
-  && kraft_slot_total(lengths, 32_768, 15) == 32_768
+  list.fold(lengths, 0, int.max) <= 15 && kraft_slot_total(lengths, 0) == 32_768
 }
 
 fn build_alphabet_lengths(
@@ -1371,8 +1365,9 @@ fn build_length_list_for_alphabet(
 // -- LZ77 match finder ------------------------------------------------
 
 fn build_lz77_commands(bytes: BitArray, total: Int) -> List(BrCommand) {
-  let #(commands_rev, _) = lz77_match_loop(bytes, 0, total, 0, dict.new(), [])
-  let trailing = total - find_consumed_position(commands_rev, 0)
+  let #(commands_rev, consumed) =
+    lz77_match_loop(bytes, 0, total, 0, dict.new(), [])
+  let trailing = total - consumed
   let commands_rev = case trailing {
     0 -> commands_rev
     _ -> [
@@ -1381,21 +1376,6 @@ fn build_lz77_commands(bytes: BitArray, total: Int) -> List(BrCommand) {
     ]
   }
   list.reverse(commands_rev)
-}
-
-fn find_consumed_position(commands_rev: List(BrCommand), acc: Int) -> Int {
-  case commands_rev {
-    [] -> acc
-    list -> find_consumed_position_sum(list, 0)
-  }
-}
-
-fn find_consumed_position_sum(commands_rev: List(BrCommand), acc: Int) -> Int {
-  case commands_rev {
-    [] -> acc
-    [cmd, ..rest] ->
-      find_consumed_position_sum(rest, acc + cmd.insert_len + cmd.copy_len)
-  }
 }
 
 fn lz77_match_loop(
@@ -1796,9 +1776,9 @@ fn emit_lz77_metablock_body(
   let writer = bw_write(writer, 0, 1)
 
   // Three complex-form Huffman descriptors.
-  let writer = emit_complex_huffman_descriptor(writer, lit_lengths, 256)
-  let writer = emit_complex_huffman_descriptor(writer, ic_lengths, 704)
-  let writer = emit_complex_huffman_descriptor(writer, dist_lengths, 64)
+  let writer = emit_complex_huffman_descriptor(writer, lit_lengths)
+  let writer = emit_complex_huffman_descriptor(writer, ic_lengths)
+  let writer = emit_complex_huffman_descriptor(writer, dist_lengths)
 
   // Command stream.
   emit_lz77_commands(
@@ -2182,25 +2162,13 @@ fn decode_compressed_metablock(
   let distance_alphabet = 16 + ndirect + int.bitwise_shift_left(48, npostfix)
 
   use #(literal_codes, reader) <- result.try(
-    decode_prefix_codes(reader, ntrees_literal, literal_alphabet, "literal", []),
+    decode_prefix_codes(reader, ntrees_literal, literal_alphabet, []),
   )
   use #(command_codes, reader) <- result.try(
-    decode_prefix_codes(
-      reader,
-      nbl_command,
-      command_alphabet,
-      "insert-and-copy",
-      [],
-    ),
+    decode_prefix_codes(reader, nbl_command, command_alphabet, []),
   )
   use #(distance_codes, reader) <- result.try(
-    decode_prefix_codes(
-      reader,
-      ntrees_distance,
-      distance_alphabet,
-      "distance",
-      [],
-    ),
+    decode_prefix_codes(reader, ntrees_distance, distance_alphabet, []),
   )
 
   let pos = bit_array.byte_size(output)
@@ -2967,13 +2935,8 @@ fn read_active_block_state(
   use #(type_code, reader) <- result.try(decode_prefix_code(
     reader,
     nbltypes + 2,
-    "block-type",
   ))
-  use #(length_code, reader) <- result.try(decode_prefix_code(
-    reader,
-    26,
-    "block-length",
-  ))
+  use #(length_code, reader) <- result.try(decode_prefix_code(reader, 26))
   use #(length, reader) <- result.try(read_block_length(reader, length_code))
   Ok(#(
     BlockState(
@@ -3125,11 +3088,7 @@ fn decode_nontrivial_context_map(
     }
   })
   let alphabet_size = ntrees + rlemax
-  use #(code, reader) <- result.try(decode_prefix_code(
-    reader,
-    alphabet_size,
-    "context-map",
-  ))
+  use #(code, reader) <- result.try(decode_prefix_code(reader, alphabet_size))
   use #(entries, reader) <- result.try(
     decode_context_map_entries(reader, code, rlemax, size, []),
   )
@@ -3265,7 +3224,6 @@ fn decode_prefix_codes(
   reader: Reader,
   remaining: Int,
   alphabet_size: Int,
-  kind: String,
   acc: List(PrefixCode),
 ) -> Result(#(List(PrefixCode), Reader), codec.CodecError) {
   case remaining {
@@ -3274,12 +3232,8 @@ fn decode_prefix_codes(
       use #(code, reader) <- result.try(decode_prefix_code(
         reader,
         alphabet_size,
-        kind,
       ))
-      decode_prefix_codes(reader, remaining - 1, alphabet_size, kind, [
-        code,
-        ..acc
-      ])
+      decode_prefix_codes(reader, remaining - 1, alphabet_size, [code, ..acc])
     }
   }
 }
@@ -3287,7 +3241,6 @@ fn decode_prefix_codes(
 fn decode_prefix_code(
   reader: Reader,
   alphabet_size: Int,
-  _kind: String,
 ) -> Result(#(PrefixCode, Reader), codec.CodecError) {
   use #(descriptor, reader) <- result.try(read_bits(reader, 2))
   case descriptor {

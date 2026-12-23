@@ -871,8 +871,6 @@ type Encoder {
     rep3: Int,
     props: Properties,
     probs: dict.Dict(Int, Int),
-    output_rev: List(Int),
-    output_len: Int,
     out_bytes_rev: List(Int),
   )
 }
@@ -890,8 +888,6 @@ fn new_encoder(props: Properties) -> Encoder {
     rep3: 0,
     props: props,
     probs: dict.new(),
-    output_rev: [],
-    output_len: 0,
     out_bytes_rev: [],
   )
 }
@@ -1203,11 +1199,7 @@ fn emit_lzma_short_rep(encoder: Encoder, pos_state: Int) -> Encoder {
       prob_key(t_is_rep0_long, encoder.state * num_pos_states_max + pos_state),
       0,
     )
-  Encoder(
-    ..encoder,
-    state: lzma_short_rep_next_state(encoder.state),
-    output_len: encoder.output_len + 1,
-  )
+  Encoder(..encoder, state: lzma_short_rep_next_state(encoder.state))
 }
 
 fn lzma_short_rep_next_state(state: Int) -> Int {
@@ -1260,11 +1252,7 @@ fn emit_lzma_literal(
       )
     }
   }
-  Encoder(
-    ..encoder,
-    state: literal_state_after(encoder.state),
-    output_len: encoder.output_len + 1,
-  )
+  Encoder(..encoder, state: literal_state_after(encoder.state))
 }
 
 fn encode_matched_literal_bits(
@@ -1376,7 +1364,6 @@ fn emit_lzma_new_distance_match(
     rep2: encoder.rep1,
     rep1: encoder.rep0,
     rep0: distance_value,
-    output_len: encoder.output_len + length,
   )
 }
 
@@ -1440,7 +1427,6 @@ fn emit_lzma_rep_match(
     rep1: new_rep1,
     rep2: new_rep2,
     rep3: new_rep3,
-    output_len: encoder.output_len + length,
   )
 }
 
@@ -1655,22 +1641,14 @@ fn encode_reverse_bit_tree_loop(
   }
 }
 
-fn encode_direct_bits(encoder: Encoder, value: Int, num_bits: Int) -> Encoder {
-  encode_direct_bits_loop(encoder, value, num_bits)
-}
-
-fn encode_direct_bits_loop(
-  encoder: Encoder,
-  value: Int,
-  remaining: Int,
-) -> Encoder {
+fn encode_direct_bits(encoder: Encoder, value: Int, remaining: Int) -> Encoder {
   case remaining {
     0 -> encoder
     _ -> {
       let bit_pos = remaining - 1
       let bit = int.bitwise_and(int.bitwise_shift_right(value, bit_pos), 1)
       let encoder = encode_direct_bit(encoder, bit)
-      encode_direct_bits_loop(encoder, value, remaining - 1)
+      encode_direct_bits(encoder, value, remaining - 1)
     }
   }
 }

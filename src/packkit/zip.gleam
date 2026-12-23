@@ -1782,7 +1782,7 @@ fn pkware_last_byte_loop(bytes: BitArray, last: Int) -> Int {
 // ============================================================
 
 type AexParams {
-  AexParams(version: Int, strength: Int, real_method: Int)
+  AexParams(strength: Int, real_method: Int)
 }
 
 /// Resolve a method-99 AE-x entry to its plain compressed bytes
@@ -1876,18 +1876,8 @@ fn parse_aex_extra(
       ))
     Ok(body) ->
       case body {
-        <<
-          version:little-size(16),
-          0x41,
-          0x45,
-          strength,
-          real_method:little-size(16),
-        >> ->
-          Ok(AexParams(
-            version: version,
-            strength: strength,
-            real_method: real_method,
-          ))
+        <<_version:size(16), 0x41, 0x45, strength, real_method:little-size(16)>> ->
+          Ok(AexParams(strength:, real_method:))
         _ ->
           Error(archive.InvalidData(
             message: "ZIP AE-x 0x9901 extra is malformed for \"" <> name <> "\"",

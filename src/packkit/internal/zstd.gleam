@@ -1569,7 +1569,7 @@ fn build_zstd_sequences(
   chunk: BitArray,
   chunk_size: Int,
 ) -> #(List(ZstdSequence), BitArray) {
-  let #(sequences_rev, literals_acc, _) =
+  let #(sequences_rev, literals_acc) =
     zstd_lz77_loop(chunk, 0, chunk_size, 0, dict.new(), [], <<>>)
   #(list.reverse(sequences_rev), literals_acc)
 }
@@ -1582,13 +1582,13 @@ fn zstd_lz77_loop(
   hashes: dict.Dict(Int, Int),
   seqs_rev: List(ZstdSequence),
   literals: BitArray,
-) -> #(List(ZstdSequence), BitArray, Int) {
+) -> #(List(ZstdSequence), BitArray) {
   case pos >= size {
     True -> {
       // Trailing literals (last partial run from `last_emit` to end).
       let trailing = zstd_byte_slice(bytes, last_emit, size - last_emit)
       let final_literals = bit_array.concat([literals, trailing])
-      #(seqs_rev, final_literals, pos)
+      #(seqs_rev, final_literals)
     }
     False ->
       case pos + seq_lz77_min_match > size {
@@ -2021,9 +2021,9 @@ fn build_seq_section_fse_compressed(
       seq_alphabet_ml_max_log,
     )
   {
-    Ok(#(ll_norm, _ll_max, ll_log, ll_desc)),
-      Ok(#(of_norm, _of_max, of_log, of_desc)),
-      Ok(#(ml_norm, _ml_max, ml_log, ml_desc))
+    Ok(#(ll_norm, ll_log, ll_desc)),
+      Ok(#(of_norm, of_log, of_desc)),
+      Ok(#(ml_norm, ml_log, ml_desc))
     -> {
       let ll_table = fse.build_state_table(ll_norm, ll_log)
       let of_table = fse.build_state_table(of_norm, of_log)
@@ -2088,7 +2088,7 @@ fn bump_count(d: dict.Dict(Int, Int), key: Int) -> Int {
 }
 
 // Prepare a single alphabet for FSE_Compressed_Mode emission.
-// Returns `(normalized, max_used, accuracy_log, description_bytes)`
+// Returns `(normalized, accuracy_log, description_bytes)`
 // or Error if the alphabet won't fit (single-symbol alphabets are
 // rejected — they're better served by RLE_Mode, which this encoder
 // doesn't emit yet, so they slip back to Predefined_Mode through
@@ -2098,7 +2098,7 @@ fn prep_alphabet(
   total: Int,
   max_symbol: Int,
   max_log: Int,
-) -> Result(#(List(Int), Int, Int, BitArray), Nil) {
+) -> Result(#(List(Int), Int, BitArray), Nil) {
   let max_used = highest_used_seq_code(counts, max_symbol)
   case max_used < 0 {
     True -> Error(Nil)
@@ -2108,7 +2108,7 @@ fn prep_alphabet(
       // than the RFC cap.
       let log = pick_accuracy_log(max_used + 1, max_log)
       let table_size = int.bitwise_shift_left(1, log)
-      case normalize_seq_counts(counts, total, max_used, table_size, log) {
+      case normalize_seq_counts(counts, total, max_used, table_size) {
         Error(_) -> Error(Nil)
         Ok(norm) -> {
           let desc = encode_fse_dist_header_with_log(norm, max_used, log)
@@ -2116,7 +2116,7 @@ fn prep_alphabet(
           // every symbol collapsed onto one position — accuracy_log
           // must be >= 5 to satisfy the 4-bit `accuracy_log - 5`
           // header field, and we already enforce that above.
-          Ok(#(norm, max_used, log, desc))
+          Ok(#(norm, log, desc))
         }
       }
     }
@@ -2152,7 +2152,6 @@ fn normalize_seq_counts(
   total: Int,
   max_used: Int,
   table_size: Int,
-  _log: Int,
 ) -> Result(List(Int), Nil) {
   case total {
     0 -> Error(Nil)
@@ -3627,7 +3626,6 @@ fn read_fse_distribution(
   let table_size = int.bitwise_shift_left(1, accuracy_log)
   use #(counts, reader) <- result.try(decode_fse_distribution(
     reader,
-    accuracy_log,
     table_size + 1,
     table_size,
     accuracy_log + 1,
@@ -3653,7 +3651,6 @@ fn read_fse_distribution(
 
 fn decode_fse_distribution(
   reader: FwdBitReader,
-  _accuracy_log: Int,
   remaining: Int,
   threshold: Int,
   bit_count: Int,
@@ -3672,7 +3669,6 @@ fn decode_fse_distribution(
           let acc = prepend_zeros(extra, acc)
           decode_fse_distribution(
             reader,
-            0,
             remaining,
             threshold,
             bit_count,
@@ -3699,7 +3695,6 @@ fn decode_fse_distribution(
             shrink_threshold(threshold, bit_count, remaining)
           decode_fse_distribution(
             reader,
-            0,
             remaining,
             threshold,
             bit_count,
@@ -3831,7 +3826,7 @@ fn decode_sequence_loop(
       let match_length = fse.ml_base(ml_code) + match_extra
       let raw_offset = int.bitwise_shift_left(1, of_code) + offset_value
       let #(actual_offset, ctx_after_offset) =
-        resolve_offset(ctx, of_code, raw_offset, literal_length)
+        resolve_offset(ctx, raw_offset, literal_length)
 
       // Copy literals and match into output_rev.
       use ctx_after_lit <- result.try(copy_literals(
@@ -3921,7 +3916,6 @@ fn read_bits_for(
 
 fn resolve_offset(
   ctx: SeqContext,
-  _of_code: Int,
   raw_offset: Int,
   literal_length: Int,
 ) -> #(Int, SeqContext) {
@@ -4025,14 +4019,6 @@ fn copy_literals(
 fn copy_match(
   ctx: SeqContext,
   offset: Int,
-  length: Int,
-) -> Result(SeqContext, codec.CodecError) {
-  copy_match_loop(ctx, offset, length)
-}
-
-fn copy_match_loop(
-  ctx: SeqContext,
-  offset: Int,
   remaining: Int,
 ) -> Result(SeqContext, codec.CodecError) {
   case remaining {
@@ -4040,7 +4026,7 @@ fn copy_match_loop(
     _ -> {
       case nth_from_back(ctx.output_rev, offset - 1) {
         Ok(byte) ->
-          copy_match_loop(
+          copy_match(
             SeqContext(..ctx, output_rev: [byte, ..ctx.output_rev]),
             offset,
             remaining - 1,

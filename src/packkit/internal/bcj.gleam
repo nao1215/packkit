@@ -189,16 +189,11 @@ fn x86_resolve_dest(src: Int, subtract: Int, prev_mask: Int) -> Int {
   let dest = int.bitwise_and(src - subtract + 0x1_0000_0000, mask32)
   case prev_mask {
     0 -> dest
-    _ -> x86_resolve_dest_loop(src, subtract, prev_mask, dest)
+    _ -> x86_resolve_dest_loop(subtract, prev_mask, dest)
   }
 }
 
-fn x86_resolve_dest_loop(
-  _src: Int,
-  subtract: Int,
-  prev_mask: Int,
-  dest: Int,
-) -> Int {
+fn x86_resolve_dest_loop(subtract: Int, prev_mask: Int, dest: Int) -> Int {
   let bit_number = mask_to_bit_number(int.bitwise_shift_right(prev_mask, 1))
   let probe_byte =
     int.bitwise_and(int.bitwise_shift_right(dest, 24 - bit_number * 8), 0xFF)

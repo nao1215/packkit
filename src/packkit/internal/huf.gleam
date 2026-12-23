@@ -705,7 +705,3 @@ fn repeat_zeros(n: Int, acc: List(Int)) -> List(Int) {
     _ -> repeat_zeros(n - 1, [0, ..acc])
   }
 }
-// -- end forward bit reader / FSE distribution parser -----------------
-
-// `decode_one_symbol` is now inlined into `decode_symbols_loop` above
-// so the recursive tail call stays TCO-eligible on the JS target.

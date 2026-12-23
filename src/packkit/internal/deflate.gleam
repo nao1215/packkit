@@ -196,11 +196,11 @@ fn skip_to_byte_boundary(reader: Reader) -> Reader {
 // -- huffman tree --------------------------------------------------------
 
 type Tree {
-  Tree(counts: List(Int), symbols: List(Int), max_sym: Int)
+  Tree(counts: List(Int), symbols: List(Int))
 }
 
 fn build_tree(lengths: List(Int)) -> Result(Tree, codec.CodecError) {
-  let max_sym = find_max_symbol(lengths, 0, -1, 0)
+  let max_sym = find_max_symbol(lengths, 0, -1)
   let counts = count_lengths(lengths)
   use _ <- result.try(validate_counts(counts, 0, 1, 0))
   let symbols = sort_symbols_by_length(lengths)
@@ -212,14 +212,10 @@ fn build_tree(lengths: List(Int)) -> Result(Tree, codec.CodecError) {
     _, _ -> counts
   }
   let symbols_normalized = case list.length(symbols) == 1 {
-    True -> [single_symbol(symbols), max_sym + 1, ..[]]
+    True -> [single_symbol(symbols), max_sym + 1]
     False -> symbols
   }
-  Ok(Tree(
-    counts: counts_normalized,
-    symbols: symbols_normalized,
-    max_sym: max_sym,
-  ))
+  Ok(Tree(counts: counts_normalized, symbols: symbols_normalized))
 }
 
 fn single_symbol(symbols: List(Int)) -> Int {
@@ -229,16 +225,11 @@ fn single_symbol(symbols: List(Int)) -> Int {
   }
 }
 
-fn find_max_symbol(
-  lengths: List(Int),
-  index: Int,
-  best: Int,
-  _unused: Int,
-) -> Int {
+fn find_max_symbol(lengths: List(Int), index: Int, best: Int) -> Int {
   case lengths {
     [] -> best
-    [0, ..rest] -> find_max_symbol(rest, index + 1, best, 0)
-    [_, ..rest] -> find_max_symbol(rest, index + 1, index, 0)
+    [0, ..rest] -> find_max_symbol(rest, index + 1, best)
+    [_, ..rest] -> find_max_symbol(rest, index + 1, index)
   }
 }
 
@@ -1290,29 +1281,18 @@ type Token {
 fn encode_dynamic_or_fixed(bytes: BitArray) -> BitArray {
   let size = bit_array.byte_size(bytes)
   case size {
-    0 -> empty_dynamic_block()
+    // An empty fixed block is much shorter than a dynamic header that
+    // describes a single-symbol code.
+    0 -> encode_huffman(<<>>)
     _ -> {
       let table = lz77.table(bytes)
       let tokens = collect_lz77_tokens(table, size, 0, dict.new(), [])
       case build_dynamic_block(tokens) {
         Ok(bytes) -> bytes
-        Error(Nil) -> encode_huffman(bytes_from_table_unused(bytes))
+        Error(Nil) -> encode_huffman(bytes)
       }
     }
   }
-}
-
-// The fallback re-runs the fixed-Huffman path on the original bytes;
-// `bytes_from_table_unused` is just the identity so we don't keep two
-// copies of the input around when the fallback never fires.
-fn bytes_from_table_unused(bytes: BitArray) -> BitArray {
-  bytes
-}
-
-fn empty_dynamic_block() -> BitArray {
-  // Emit an empty fixed block — much shorter than a dynamic header
-  // describing a single-symbol code, and trivially correct.
-  encode_huffman(<<>>)
 }
 
 // -- LZ77 token collection ----------------------------------------------

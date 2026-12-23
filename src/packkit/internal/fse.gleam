@@ -71,7 +71,7 @@ pub fn build_state_table(
   accuracy_log: Int,
 ) -> dict.Dict(Int, StateEntry) {
   let table_size = int.bitwise_shift_left(1, accuracy_log)
-  let position_dict = assign_positions(normalized, accuracy_log, table_size)
+  let position_dict = assign_positions(normalized, table_size)
   let symbol_counts = real_counts(normalized, dict.new(), 0)
   // symbol_next[s] starts at the symbol's count (per zstd reference).
   // As we walk cells in order, each occurrence consumes one increment
@@ -109,7 +109,6 @@ fn real_counts(
 /// Less-probable symbols (`-1`) occupy the high cells in reverse.
 fn assign_positions(
   normalized: List(Int),
-  _accuracy_log: Int,
   table_size: Int,
 ) -> dict.Dict(Int, Int) {
   let mask = table_size - 1
@@ -437,8 +436,6 @@ fn bytes_to_reverse_list(bytes: BitArray, acc: List(Int)) -> List(Int) {
     _ -> acc
   }
 }
-
-// -- state-driven decode helper ----------------------------------------
 
 // -- zstd sequence code tables -----------------------------------------
 

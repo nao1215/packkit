@@ -984,9 +984,7 @@ fn decode_internal(
 ) -> Result(archive.Archive, archive.ArchiveError) {
   use _ <- result.try(entry.check_input(bytes, limits))
 
-  use #(next_offset, next_size, _crc) <- result.try(parse_signature_header(
-    bytes,
-  ))
+  use #(next_offset, next_size) <- result.try(parse_signature_header(bytes))
   use packed_streams <- result.try(slice_required(
     bytes,
     signature_size,
@@ -1074,7 +1072,7 @@ fn decode_encoded_header(
 
 fn parse_signature_header(
   bytes: BitArray,
-) -> Result(#(Int, Int, Int), archive.ArchiveError) {
+) -> Result(#(Int, Int), archive.ArchiveError) {
   case bytes {
     <<
       0x37,
@@ -1090,7 +1088,7 @@ fn parse_signature_header(
       next_offset_hi:little-unsigned-size(32),
       next_size_lo:little-unsigned-size(32),
       next_size_hi:little-unsigned-size(32),
-      next_crc:little-unsigned-size(32),
+      _next_crc:bytes-size(4),
       _:bytes,
     >> -> {
       // The 7z spec records `next_header_offset` and `next_header_size`
@@ -1104,7 +1102,7 @@ fn parse_signature_header(
       let next_size =
         int.bitwise_shift_left(next_size_hi, 32)
         |> int.bitwise_or(next_size_lo)
-      Ok(#(next_offset, next_size, next_crc))
+      Ok(#(next_offset, next_size))
     }
     _ -> Error(archive.InvalidData(message: "invalid 7z signature header"))
   }
@@ -1377,8 +1375,6 @@ fn parse_main_streams_info(
       folders: [],
       folder_unpack_sizes: [],
       substream_sizes: [],
-      have_pack: False,
-      have_unpack: False,
     )
   parse_streams_loop(bytes, state, additional_streams)
 }
@@ -1390,8 +1386,6 @@ type StreamsParser {
     folders: List(ParsedFolder),
     folder_unpack_sizes: List(List(Int)),
     substream_sizes: List(Int),
-    have_pack: Bool,
-    have_unpack: Bool,
   )
 }
 
@@ -1425,12 +1419,7 @@ fn parse_streams_loop(
           use #(pack_pos, pack_sizes, rest) <- result.try(parse_pack_info(rest))
           parse_streams_loop(
             rest,
-            StreamsParser(
-              ..state,
-              pack_pos: pack_pos,
-              pack_sizes: pack_sizes,
-              have_pack: True,
-            ),
+            StreamsParser(..state, pack_pos: pack_pos, pack_sizes: pack_sizes),
             additional_streams,
           )
         }
@@ -1444,7 +1433,6 @@ fn parse_streams_loop(
               ..state,
               folders: folders,
               folder_unpack_sizes: folder_unpack_sizes,
-              have_unpack: True,
             ),
             additional_streams,
           )
@@ -1458,13 +1446,11 @@ fn parse_streams_loop(
           // folder's final output and therefore the sum of its
           // substreams.
           let folder_totals = list.map(state.folder_unpack_sizes, last_of_list)
-          use #(_per_folder, substream_sizes, rest) <- result.try(
-            parse_sub_streams_info(
-              rest,
-              list.length(state.folders),
-              folder_totals,
-            ),
-          )
+          use #(substream_sizes, rest) <- result.try(parse_sub_streams_info(
+            rest,
+            list.length(state.folders),
+            folder_totals,
+          ))
           parse_streams_loop(
             rest,
             StreamsParser(..state, substream_sizes: substream_sizes),
@@ -1813,7 +1799,7 @@ fn parse_one_folder(
       // Linear chain (every coder is (1 in, 1 out)) → use the
       // canonical (i, i-1) bind pair sequence and a single packed
       // stream.
-      use #(after_bind_pairs, _) <- result.try(consume_linear_bind_pairs(
+      use after_bind_pairs <- result.try(consume_linear_bind_pairs(
         rest,
         1,
         num_bind_pairs,
@@ -1890,8 +1876,8 @@ fn consume_linear_bind_pairs(
   bytes: BitArray,
   next_in_idx: Int,
   remaining: Int,
-) -> Result(#(BitArray, Nil), archive.ArchiveError) {
-  use <- bool.guard(when: remaining == 0, return: Ok(#(bytes, Nil)))
+) -> Result(BitArray, archive.ArchiveError) {
+  use <- bool.guard(when: remaining == 0, return: Ok(bytes))
   use #(in_idx, after_in) <- result.try(read_number(bytes))
   use #(out_idx, after_out) <- result.try(read_number(after_in))
   let expected_out_idx = next_in_idx - 1
@@ -2521,7 +2507,7 @@ fn parse_sub_streams_info(
   bytes: BitArray,
   num_folders: Int,
   folder_unpack_sizes: List(Int),
-) -> Result(#(List(Int), List(Int), BitArray), archive.ArchiveError) {
+) -> Result(#(List(Int), BitArray), archive.ArchiveError) {
   let initial = SubStreamsAcc(per_folder: [], explicit_sizes: [])
   use #(acc, rest) <- result.try(sub_streams_loop_collect(
     bytes,
@@ -2541,7 +2527,7 @@ fn parse_sub_streams_info(
       [],
     )
   case list.length(sizes) == total_substreams {
-    True -> Ok(#(per_folder, sizes, rest))
+    True -> Ok(#(sizes, rest))
     False ->
       Error(archive.InvalidData(
         message: "7z SubStreamsInfo: derived substream count mismatch",
@@ -2963,7 +2949,7 @@ fn maybe_wrap_aes_chain_error(
       let original = case err {
         archive.InvalidData(message:) -> message
         archive.Unsupported(feature:) -> feature
-        other -> string_inspect(other)
+        other -> string.inspect(other)
       }
       archive.InvalidData(
         message: "7z AES decrypt produced invalid plaintext for the "
@@ -2972,10 +2958,6 @@ fn maybe_wrap_aes_chain_error(
       )
     }
   }
-}
-
-fn string_inspect(value: a) -> String {
-  string.inspect(value)
 }
 
 fn dispatch_coder(
