@@ -31,7 +31,7 @@ pub fn encode(bytes bytes: BitArray) -> Result(BitArray, codec.CodecError) {
   let block_check = <<checksum.crc32(bytes):size(32)-little>>
   let block_body = bit_array.concat([block_header, lzma2_payload])
   let block_padding =
-    bytes.repeat(0, padding_to_align(bit_array.byte_size(block_body), 4))
+    bytes.repeat(0, bytes.padding(bit_array.byte_size(block_body), 4))
   let block_full = bit_array.concat([block_body, block_padding, block_check])
   let unpadded =
     bit_array.byte_size(block_header)
@@ -61,19 +61,19 @@ fn encode_block_header(
   // = `compressed_size` (the LZMA2 byte stream we just emitted).
   // Filter: LZMA2 (id 0x21) with a 1-byte properties value of 0x16
   // (matches what `xz -c` emits).
-  let comp_vi = encode_varint(compressed_size)
+  let comp_vi = bytes.varint(compressed_size)
   let pre_pad =
     bit_array.concat([
       <<0xC0>>,
       comp_vi,
-      encode_varint(uncompressed_size),
+      bytes.varint(uncompressed_size),
       <<0x21, 0x01, 0x16>>,
     ])
   let body_len_no_size_byte = bit_array.byte_size(pre_pad) + 1
   // header_size_minus_crc is body_len + 1 for the size byte itself.
   // Total header size must be a multiple of 4.
   let total_no_pad = body_len_no_size_byte + 4
-  let total_size = total_no_pad + padding_to_align(total_no_pad, 4)
+  let total_size = total_no_pad + bytes.padding(total_no_pad, 4)
   let header_size_byte = total_size / 4 - 1
   let padding = bytes.repeat(0, total_size - total_no_pad)
   let body_with_size =
@@ -151,13 +151,13 @@ fn encode_index(unpadded_size: Int, uncompressed_size: Int) -> BitArray {
   let body =
     bit_array.concat([
       <<0x00, 0x01>>,
-      encode_varint(unpadded_size),
-      encode_varint(uncompressed_size),
+      bytes.varint(unpadded_size),
+      bytes.varint(uncompressed_size),
     ])
   let body_with_padding =
     bit_array.concat([
       body,
-      bytes.repeat(0, padding_to_align(bit_array.byte_size(body), 4)),
+      bytes.repeat(0, bytes.padding(bit_array.byte_size(body), 4)),
     ])
   let crc = checksum.crc32(body_with_padding)
   bit_array.concat([body_with_padding, <<crc:size(32)-little>>])
@@ -172,19 +172,6 @@ fn encode_stream_footer(index_size: Int) -> BitArray {
     flags,
     <<0x59, 0x5A>>,
   ])
-}
-
-fn encode_varint(value: Int) -> BitArray {
-  case value < 0x80 {
-    True -> <<value>>
-    False -> {
-      let byte = int.bitwise_or(int.bitwise_and(value, 0x7F), 0x80)
-      bit_array.concat([
-        <<byte>>,
-        encode_varint(int.bitwise_shift_right(value, 7)),
-      ])
-    }
-  }
 }
 
 /// Decode an xz stream using explicit limits.
@@ -415,7 +402,7 @@ fn decode_block(
           )
           // Block padding aligns to 4 bytes.
           let used = payload_offset + payload_size
-          let pad = padding_to_align(used, 4)
+          let pad = bytes.padding(used, 4)
           let after_padding = payload_offset + payload_size + pad
           use <- bool.guard(
             when: pad > 0
@@ -891,7 +878,7 @@ fn finalize_stream(
     )),
   )
   let bytes_after_indicator = varint_size(num_records) + records_size(records)
-  let pad = padding_to_align(1 + bytes_after_indicator, 4)
+  let pad = bytes.padding(1 + bytes_after_indicator, 4)
   use <- bool.guard(
     when: pad > 0 && !slice_is_zero(rest, 0, pad),
     return: Error(codec.InvalidData(
@@ -1058,13 +1045,5 @@ fn slice_is_zero(bytes: BitArray, offset: Int, length: Int) -> Bool {
   case bit_array.slice(bytes, offset, length) {
     Ok(chunk) -> bytes.all_zero(chunk)
     Error(_) -> True
-  }
-}
-
-fn padding_to_align(used: Int, alignment: Int) -> Int {
-  let leftover = used % alignment
-  case leftover {
-    0 -> 0
-    _ -> alignment - leftover
   }
 }

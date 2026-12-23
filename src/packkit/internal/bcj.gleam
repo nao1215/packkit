@@ -232,22 +232,7 @@ pub fn powerpc_decode(
   bytes bytes: BitArray,
   start_offset start_offset: Int,
 ) -> BitArray {
-  let total = bit_array.byte_size(bytes)
-  let aligned = total - { total % 4 }
-  case aligned {
-    0 -> bytes
-    _ ->
-      case
-        bit_array.slice(bytes, 0, aligned),
-        bit_array.slice(bytes, aligned, total - aligned)
-      {
-        Ok(head), Ok(tail) -> {
-          let body = powerpc_decode_words(head, start_offset, 0, <<>>)
-          bit_array.concat([body, tail])
-        }
-        _, _ -> bytes
-      }
-  }
+  powerpc_decode_words(bytes, start_offset, 0, <<>>)
 }
 
 fn powerpc_decode_words(
@@ -274,7 +259,8 @@ fn powerpc_decode_words(
         True ->
           powerpc_apply(b0, b1, b2, b3, rest, start_offset, word_index, acc)
       }
-    _ -> acc
+    // The last bytes do not fill a word and pass through.
+    _ -> <<acc:bits, bytes:bits>>
   }
 }
 
@@ -443,22 +429,7 @@ pub fn sparc_decode(
   bytes bytes: BitArray,
   start_offset start_offset: Int,
 ) -> BitArray {
-  let total = bit_array.byte_size(bytes)
-  let aligned = total - { total % 4 }
-  case aligned {
-    0 -> bytes
-    _ ->
-      case
-        bit_array.slice(bytes, 0, aligned),
-        bit_array.slice(bytes, aligned, total - aligned)
-      {
-        Ok(head), Ok(tail) -> {
-          let body = sparc_decode_words(head, start_offset, 0, <<>>)
-          bit_array.concat([body, tail])
-        }
-        _, _ -> bytes
-      }
-  }
+  sparc_decode_words(bytes, start_offset, 0, <<>>)
 }
 
 fn sparc_decode_words(
@@ -479,7 +450,8 @@ fn sparc_decode_words(
             bit_array.concat([acc, <<b0, b1, b2, b3>>]),
           )
       }
-    _ -> acc
+    // The last bytes do not fill a word and pass through.
+    _ -> <<acc:bits, bytes:bits>>
   }
 }
 
@@ -558,22 +530,7 @@ pub fn arm64_decode(
   bytes bytes: BitArray,
   start_offset start_offset: Int,
 ) -> BitArray {
-  let total = bit_array.byte_size(bytes)
-  let aligned = total - { total % 4 }
-  case aligned {
-    0 -> bytes
-    _ ->
-      case
-        bit_array.slice(bytes, 0, aligned),
-        bit_array.slice(bytes, aligned, total - aligned)
-      {
-        Ok(head), Ok(tail) -> {
-          let body = arm64_decode_words(head, start_offset, 0, <<>>)
-          bit_array.concat([body, tail])
-        }
-        _, _ -> bytes
-      }
-  }
+  arm64_decode_words(bytes, start_offset, 0, <<>>)
 }
 
 fn arm64_decode_words(
@@ -600,7 +557,7 @@ fn arm64_decode_words(
             rest,
             start_offset,
             word_index + 1,
-            bit_array.concat([acc, write_le32(new_instr)]),
+            bit_array.concat([acc, <<new_instr:size(32)-little>>]),
           )
         }
         Arm64Adrp ->
@@ -610,7 +567,7 @@ fn arm64_decode_words(
                 rest,
                 start_offset,
                 word_index + 1,
-                bit_array.concat([acc, write_le32(new_instr)]),
+                bit_array.concat([acc, <<new_instr:size(32)-little>>]),
               )
             Error(Nil) ->
               arm64_decode_words(
@@ -629,7 +586,8 @@ fn arm64_decode_words(
           )
       }
     }
-    _ -> acc
+    // The last bytes do not fill a word and pass through.
+    _ -> <<acc:bits, bytes:bits>>
   }
 }
 
@@ -692,16 +650,6 @@ fn arm64_adrp_apply(instr: Int, src: Int, pc: Int) -> Int {
   |> int.bitwise_and(mask32)
 }
 
-fn write_le32(value: Int) -> BitArray {
-  let masked = int.bitwise_and(value, mask32)
-  <<
-    int.bitwise_and(masked, 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 8), 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 16), 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 24), 0xFF),
-  >>
-}
-
 /// Decode an ARM (A32) BCJ-encoded byte sequence.  ARM BCJ looks
 /// for `BL` (branch-with-link) instructions on 4-byte boundaries:
 /// the high byte is `0xEB` and the low 24 bits are the
@@ -711,22 +659,7 @@ pub fn arm_decode(
   bytes bytes: BitArray,
   start_offset start_offset: Int,
 ) -> BitArray {
-  let total = bit_array.byte_size(bytes)
-  let aligned = total - { total % 4 }
-  case aligned {
-    0 -> bytes
-    _ ->
-      case
-        bit_array.slice(bytes, 0, aligned),
-        bit_array.slice(bytes, aligned, total - aligned)
-      {
-        Ok(head), Ok(tail) -> {
-          let body = arm_decode_words(head, start_offset, 0, <<>>)
-          bit_array.concat([body, tail])
-        }
-        _, _ -> bytes
-      }
-  }
+  arm_decode_words(bytes, start_offset, 0, <<>>)
 }
 
 fn arm_decode_words(
@@ -772,7 +705,8 @@ fn arm_decode_words(
         word_index + 1,
         bit_array.concat([acc, <<b0, b1, b2, b3>>]),
       )
-    _ -> acc
+    // The last bytes do not fill a word and pass through.
+    _ -> <<acc:bits, bytes:bits>>
   }
 }
 
@@ -790,22 +724,7 @@ pub fn ia64_decode(
   bytes bytes: BitArray,
   start_offset start_offset: Int,
 ) -> BitArray {
-  let total = bit_array.byte_size(bytes)
-  let aligned = total - { total % 16 }
-  case aligned {
-    0 -> bytes
-    _ ->
-      case
-        bit_array.slice(bytes, 0, aligned),
-        bit_array.slice(bytes, aligned, total - aligned)
-      {
-        Ok(head), Ok(tail) -> {
-          let body = ia64_decode_bundles(head, start_offset, 0, <<>>)
-          bit_array.concat([body, tail])
-        }
-        _, _ -> bytes
-      }
-  }
+  ia64_decode_bundles(bytes, start_offset, 0, <<>>)
 }
 
 fn ia64_decode_bundles(
@@ -825,7 +744,8 @@ fn ia64_decode_bundles(
         bit_array.concat([acc, new_bundle]),
       )
     }
-    _ -> acc
+    // The last bytes do not fill a bundle and pass through.
+    _ -> <<acc:bits, bytes:bits>>
   }
 }
 
@@ -879,7 +799,7 @@ fn ia64_process_slot(
 ) -> List(Int) {
   let byte_pos = int.bitwise_shift_right(bit_pos, 3)
   let bit_res = int.bitwise_and(bit_pos, 7)
-  let six = list_take_range(bytes_list, byte_pos, 6)
+  let six = list.take(list.drop(bytes_list, byte_pos), 6)
   case list.length(six) == 6 {
     False -> bytes_list
     True -> {
@@ -942,25 +862,6 @@ fn ia64_write_le48(value: Int, remaining: Int, acc: List(Int)) -> List(Int) {
         ..acc
       ])
     }
-  }
-}
-
-fn list_take_range(items: List(Int), start: Int, count: Int) -> List(Int) {
-  case start {
-    0 -> list_take_n(items, count, [])
-    _ ->
-      case items {
-        [] -> []
-        [_, ..rest] -> list_take_range(rest, start - 1, count)
-      }
-  }
-}
-
-fn list_take_n(items: List(Int), count: Int, acc: List(Int)) -> List(Int) {
-  case count, items {
-    0, _ -> list.reverse(acc)
-    _, [] -> list.reverse(acc)
-    _, [b, ..rest] -> list_take_n(rest, count - 1, [b, ..acc])
   }
 }
 
@@ -1048,7 +949,7 @@ fn riscv_step(
   pos: Int,
   start_offset: Int,
 ) -> #(List(Int), Int) {
-  let slice = list_take_range(bytes_list, pos, 8)
+  let slice = list.take(list.drop(bytes_list, pos), 8)
   case slice {
     [b0, b1, b2, b3, b4, b5, b6, b7] ->
       case b0 {
@@ -1181,12 +1082,17 @@ fn riscv_decode_pair_apply(
       0x17 + int.bitwise_shift_left(2, 7),
       int.bitwise_and(int.bitwise_shift_left(inst2, 12), mask32),
     )
-  let new_inst2 = addr
-  let bytes_inst = le32_bytes(new_inst)
-  let bytes_inst2 = le32_bytes(new_inst2)
-  let updated =
-    list_replace_range(bytes_list, pos, list.append(bytes_inst, bytes_inst2))
-  #(updated, 8)
+  riscv_replace_pair(bytes_list, pos, new_inst, addr)
+}
+
+fn riscv_replace_pair(
+  bytes_list: List(Int),
+  pos: Int,
+  inst: Int,
+  inst2: Int,
+) -> #(List(Int), Int) {
+  let pair = bytes.to_list(<<inst:size(32)-little, inst2:size(32)-little>>)
+  #(list_replace_range(bytes_list, pos, pair), 8)
 }
 
 fn riscv_decode_special_auipc(
@@ -1224,11 +1130,7 @@ fn riscv_decode_special_auipc(
       int.bitwise_or(0x17, int.bitwise_shift_left(inst2_rs1, 7)),
       auipc_imm,
     )
-  let bytes_inst = le32_bytes(new_inst)
-  let bytes_inst2 = le32_bytes(new_inst2)
-  let updated =
-    list_replace_range(bytes_list, pos, list.append(bytes_inst, bytes_inst2))
-  #(updated, 8)
+  riscv_replace_pair(bytes_list, pos, new_inst, new_inst2)
 }
 
 fn not_auipc_pair(auipc: Int, inst2: Int) -> Bool {
@@ -1246,16 +1148,6 @@ fn not_special_auipc(auipc: Int, inst2_rs1: Int) -> Bool {
   let lhs = int.bitwise_and(int.bitwise_shift_left(diff, 18), mask32)
   let rhs = int.bitwise_and(inst2_rs1, 0x1D)
   lhs >= rhs
-}
-
-fn le32_bytes(value: Int) -> List(Int) {
-  let masked = int.bitwise_and(value, mask32)
-  [
-    int.bitwise_and(masked, 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 8), 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 16), 0xFF),
-    int.bitwise_and(int.bitwise_shift_right(masked, 24), 0xFF),
-  ]
 }
 
 // ---------- Delta ----------

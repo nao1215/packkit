@@ -74,10 +74,9 @@ fn decode_loop(
   // The name and the body are each padded to a multiple of 4 bytes,
   // counted from the start of the header.
   let name_size = header.namesize
-  let name_padding =
-    pad_to_align(header_size + name_size) - header_size - name_size
+  let name_padding = bytes.padding(header_size + name_size, align)
   let body_size = header.filesize
-  let body_padding = pad_to_align(body_size) - body_size
+  let body_padding = bytes.padding(body_size, align)
   use #(name_bits, body, rest) <- result.try(case after_header {
     <<
       name_bits:bytes-size(name_size),
@@ -358,15 +357,7 @@ fn hex_digits_loop(value: Int, remaining: Int, acc: BitArray) -> BitArray {
 }
 
 fn align_padding(position: Int) -> BitArray {
-  let aligned = pad_to_align(position)
-  bytes.repeat(0, aligned - position)
-}
-
-fn pad_to_align(position: Int) -> Int {
-  case position % align {
-    0 -> position
-    rem -> position + { align - rem }
-  }
+  bytes.repeat(0, bytes.padding(position, align))
 }
 
 fn slice_or_error(

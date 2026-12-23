@@ -239,3 +239,28 @@ pub fn append_low(acc: BitArray, value: Int, count: Int) -> BitArray {
       )
   }
 }
+
+/// Returns how many bytes to add to `size` to reach the next multiple of
+/// `alignment`, or 0 when it already is one.
+pub fn padding(size: Int, alignment: Int) -> Int {
+  case size % alignment {
+    0 -> 0
+    used -> alignment - used
+  }
+}
+
+/// Encodes `value` in 7-bit groups, lowest first, with the top bit set on
+/// every byte but the last (LEB128). xz and Snappy store sizes this way.
+pub fn varint(value: Int) -> BitArray {
+  varint_loop(value, <<>>)
+}
+
+fn varint_loop(value: Int, acc: BitArray) -> BitArray {
+  case value < 0x80 {
+    True -> <<acc:bits, value>>
+    False -> {
+      let byte = int.bitwise_or(int.bitwise_and(value, 0x7F), 0x80)
+      varint_loop(int.bitwise_shift_right(value, 7), <<acc:bits, byte>>)
+    }
+  }
+}
