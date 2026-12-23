@@ -60,7 +60,7 @@ The tests must pick the same inputs on every run, or the gate fails on code that
 | `packkit/internal/bzip2` | 131 | 39 | 1 | 77.2% |
 | `packkit/internal/checksum` | 51 | 7 | 0 | 87.9% |
 | `packkit/internal/cpio` | 31 | 10 | 0 | 75.6% |
-| `packkit/internal/deflate` | 257 | 53 | 0 | 82.9% |
+| `packkit/internal/deflate` | 250 | 51 | 0 | 83.1% |
 | `packkit/internal/entry` | 8 | 3 | 0 | 72.7% |
 | `packkit/internal/fse` | 69 | 12 | 0 | 85.2% |
 | `packkit/internal/huf` | 58 | 18 | 0 | 76.3% |
@@ -76,5 +76,5 @@ The tests must pick the same inputs on every run, or the gate fails on code that
 | `packkit/internal/zstd` | 170 | 119 | 0 | 58.8% |
 | `packkit/seven_z` | 149 | 89 | 0 | 62.6% |
 | `packkit/zip` | 103 | 141 | 0 | 42.2% |
-| all | 1835 | 942 | 4 | 66.1% |
+| all | 1828 | 940 | 4 | 66.1% |
 <!-- mutation:end -->
