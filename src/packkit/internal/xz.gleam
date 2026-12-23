@@ -109,10 +109,7 @@ fn emit_lzma_chunks(
   case remaining_size {
     0 -> bit_array.concat([acc, <<0x00>>])
     n -> {
-      let chunk_size = case n > lzma2_lzma_chunk_max {
-        True -> lzma2_lzma_chunk_max
-        False -> n
-      }
+      let chunk_size = int.min(n, lzma2_lzma_chunk_max)
       let #(payload, rest) = bytes.split_at(remaining, chunk_size)
       let compressed = lzma.encode_with_lz77(bytes: payload, props: props)
       let csize = bit_array.byte_size(compressed)

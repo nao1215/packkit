@@ -1107,10 +1107,7 @@ fn lz77_consider_match(
         commands_rev,
       )
     False -> {
-      let cap = case total - pos < lz77_max_match {
-        True -> total - pos
-        False -> lz77_max_match
-      }
+      let cap = int.min(total - pos, lz77_max_match)
       let m_len = lz77.match_length(bytes, prev, pos, cap, 0)
       case m_len >= lz77_min_match {
         True -> {
@@ -1516,10 +1513,7 @@ fn encode_chunks(
   case remaining <= 0 {
     True -> writer
     False -> {
-      let chunk_size = case remaining > uncompressed_chunk_size {
-        True -> uncompressed_chunk_size
-        False -> remaining
-      }
+      let chunk_size = int.min(remaining, uncompressed_chunk_size)
       let writer =
         emit_uncompressed_metablock(writer, bytes, consumed, chunk_size)
       encode_chunks(writer, bytes, consumed + chunk_size, total)

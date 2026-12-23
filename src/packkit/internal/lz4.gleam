@@ -146,10 +146,7 @@ fn encode_blocks(remaining: BitArray, acc: List(BitArray)) -> BitArray {
   case total {
     0 -> bit_array.concat(list.reverse(acc))
     _ -> {
-      let chunk_size = case total > default_block_max {
-        True -> default_block_max
-        False -> total
-      }
+      let chunk_size = int.min(total, default_block_max)
       let #(chunk, after) = bytes.split_at(remaining, chunk_size)
       // Try real LZ77 compression first; fall back to an uncompressed
       // block when the result doesn't shrink (or matches the input

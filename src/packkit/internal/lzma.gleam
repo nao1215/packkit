@@ -1110,10 +1110,7 @@ fn lz77_main_loop(
                   lz77_main_loop(bytes, pos + 1, size, encoder, hashes)
                 }
                 False -> {
-                  let cap = case size - pos < lzma_lz77_max_match {
-                    True -> size - pos
-                    False -> lzma_lz77_max_match
-                  }
+                  let cap = int.min(size - pos, lzma_lz77_max_match)
                   let m_len = lz77.match_length(bytes, prev, pos, cap, 0)
                   case m_len >= lzma_lz77_min_match {
                     True -> {
@@ -1288,11 +1285,11 @@ fn emit_lzma_match(
 }
 
 fn which_rep_slot(encoder: Encoder, distance_value: Int) -> Option(Int) {
-  case True {
-    _ if distance_value == encoder.rep0 -> Some(0)
-    _ if distance_value == encoder.rep1 -> Some(1)
-    _ if distance_value == encoder.rep2 -> Some(2)
-    _ if distance_value == encoder.rep3 -> Some(3)
+  case distance_value {
+    d if d == encoder.rep0 -> Some(0)
+    d if d == encoder.rep1 -> Some(1)
+    d if d == encoder.rep2 -> Some(2)
+    d if d == encoder.rep3 -> Some(3)
     _ -> None
   }
 }

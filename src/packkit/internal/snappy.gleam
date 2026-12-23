@@ -86,10 +86,7 @@ fn encode_chunks(remaining: BitArray, acc: List(BitArray)) -> BitArray {
   case total {
     0 -> bit_array.concat(list.reverse(acc))
     _ -> {
-      let chunk_size = case total > max_uncompressed_chunk {
-        True -> max_uncompressed_chunk
-        False -> total
-      }
+      let chunk_size = int.min(total, max_uncompressed_chunk)
       let #(chunk, after) = bytes.split_at(remaining, chunk_size)
 
       let crc = checksum.snappy_mask(crc: checksum.crc32c(data: chunk))
