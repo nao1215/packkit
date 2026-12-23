@@ -562,6 +562,7 @@ fn find_largest_loop(
   }
 }
 
+// Adds `diff` to the count at `target_idx`, which keeps at least one slot.
 fn adjust_normalized_at(
   normalized: List(Int),
   target_idx: Int,
@@ -573,7 +574,7 @@ fn adjust_normalized_at(
     [] -> list.reverse(acc)
     [head, ..rest] -> {
       let new_head = case cur_idx == target_idx {
-        True -> head + diff
+        True -> int.max(head + diff, 1)
         False -> head
       }
       adjust_normalized_at(rest, target_idx, diff, cur_idx + 1, [
@@ -1495,7 +1496,9 @@ fn highest_used_symbol(counts: dict.Dict(Int, Int)) -> Int {
 
 // Floor-and-give-rest-to-largest normalization.  Every used symbol ends
 // up with at least one state slot so the resulting state table can encode
-// any input symbol.
+// any input symbol.  Rounding rare symbols up to one slot can overfill the
+// table by more slots than the most frequent symbol can give; the rest
+// then comes from whichever symbol has the most, one at a time.
 fn normalize_counts(
   counts: dict.Dict(Int, Int),
   max_used: Int,
@@ -1504,7 +1507,35 @@ fn normalize_counts(
   let total = int.sum(dict.values(counts))
   let raw = build_floor_normalized(counts, total, table_size, 0, max_used, [])
   let largest = find_largest_count_index(counts, max_used)
-  adjust_normalized_at(raw, largest, table_size - int.sum(raw), 0, [])
+  let spare = table_size - int.sum(raw)
+  let adjusted = adjust_normalized_at(raw, largest, spare, 0, [])
+  take_from_largest(adjusted, int.sum(adjusted) - table_size)
+}
+
+// Takes `excess` slots, one at a time, from the symbol that has the most.
+// The table has a slot for every symbol in use, so while it is overfull some
+// symbol has at least two and none drops to zero.
+fn take_from_largest(normalized: List(Int), excess: Int) -> List(Int) {
+  case excess {
+    0 -> normalized
+    _ -> {
+      let most = list.fold(normalized, 0, int.max)
+      take_from_largest(decrement_first(normalized, most, []), excess - 1)
+    }
+  }
+}
+
+fn decrement_first(
+  normalized: List(Int),
+  value: Int,
+  acc: List(Int),
+) -> List(Int) {
+  case normalized {
+    [] -> list.reverse(acc)
+    [head, ..rest] if head == value ->
+      list.append(list.reverse(acc), [head - 1, ..rest])
+    [head, ..rest] -> decrement_first(rest, value, [head, ..acc])
+  }
 }
 
 fn build_floor_normalized(
