@@ -832,11 +832,11 @@ fn parse_unix_uid_gid_new(body: BitArray) -> Result(#(Int, Int), Nil) {
 }
 
 // Decode a little-endian unsigned integer from the head of `bytes`,
-// after the byte that holds its width.  packkit's extras are always emitted with
-// width = 4, but other producers may use 1, 2, or 8 (the new
-// 0x7875 form is intentionally variable-width).  Widths we don't
-// recognise return an error so the caller falls back to the old form
-// or skips the extra entirely.
+// after the byte that holds its width.  packkit always writes width 4,
+// but other producers may use 1, 2, or 8 (the new 0x7875 form is
+// intentionally variable-width).  Widths we don't recognise return an
+// error so the caller falls back to the old form or skips the extra
+// entirely.
 fn decode_unix_uid_gid_value(bytes: BitArray) -> Result(#(Int, BitArray), Nil) {
   case bytes {
     <<1, value, rest:bytes>> -> Ok(#(value, rest))

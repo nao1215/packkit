@@ -1230,8 +1230,9 @@ fn bump(freqs: dict.Dict(Int, Int), symbol: Int) -> dict.Dict(Int, Int) {
 //
 /// Build code lengths for an alphabet of `alphabet_size` symbols given
 /// the frequencies of the symbols that occur, of which there must be at
-/// least one.  The other symbols get length 0.  Returns `Error(Nil)` when the natural Huffman tree would exceed `max_len`
-/// bits so the caller can fall back to a different block strategy.
+/// least one.  The other symbols get length 0.  Returns `Error(Nil)` when
+/// the natural Huffman tree would exceed `max_len` bits so the caller can
+/// fall back to a different block strategy.
 fn huffman_code_lengths(
   freqs: dict.Dict(Int, Int),
   alphabet_size: Int,
