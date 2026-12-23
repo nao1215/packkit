@@ -658,14 +658,15 @@ pub fn literals_without_matches_use_four_huffman_streams_test() -> Nil {
 }
 
 /// Bytes above 127 need more weights than the direct form of the tree
-/// description holds, so it is FSE-compressed. The two payloads have an odd
-/// and an even number of weights.
+/// description holds, so it is FSE-compressed. The last two payloads have an
+/// even and an odd number of weights that end in different values.
 pub fn literals_with_high_bytes_use_an_fse_coded_tree_test() -> Nil {
   let small = fixture.no_matches(alphabet: 13, count: 1000)
-  list.each([10, 11], fn(offset) {
+  list.each([#(19, 10), #(1, 120), #(1, 121)], fn(spread) {
+    let #(factor, offset) = spread
     let payload =
       bytes.to_list(small)
-      |> list.map(fn(byte) { byte * 19 + offset })
+      |> list.map(fn(byte) { byte * factor + offset })
       |> bytes.from_list
     let assert Ok(encoded) = packkit.compress(payload, with: codec.Zstd)
     assert bit_array.byte_size(encoded) < 700
