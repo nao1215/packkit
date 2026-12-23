@@ -9,6 +9,7 @@ The `Unreleased` section is the staging area for post-release changes
 
 ### Fixed
 
+- On JavaScript, `packkit.decompress` with `codec.Zstd`, and reading a ZIP entry stored with Zstandard, threw `RangeError: Maximum call stack size exceeded` for valid data with many matches, blocks or frames. A 3123-byte input was enough. The size of the data no longer affects how deep the calls go.
 - `packkit.compress` with `codec.Zstd`, and ZIP entries stored with Zstandard, wrote a corrupt frame for some inputs longer than 16383 bytes, because each block after the first assumed the wrong recent match offsets. Decompressing it failed or returned different bytes. The frame now decodes to the original data.
 - `packkit.compress` with `codec.Zstd`, and ZIP entries stored with Zstandard, wrote a corrupt frame for data with many matches of which most lengths were rare. A 651-byte input was enough. Decompressing it failed or returned different bytes. The frame now decodes to the original data.
 
