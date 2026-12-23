@@ -1,11 +1,12 @@
 %% Reference implementations for test/packkit_reference_differential_test.gleam:
-%% OTP's zlib, erlang:crc32 / adler32 and crypto. Bytes cross the boundary
+%% OTP's zlib, zstd (OTP 28 and later), erlang:crc32 / adler32 and crypto. Bytes cross the boundary
 %% as upper-case hex strings so the JavaScript side does not depend on the
 %% runtime representation of Gleam bit arrays.
 -module(packkit_reference_ffi).
 -export([zlib_compress/1, zlib_uncompress/1, gzip/1, gunzip/1,
          raw_deflate/1, raw_inflate/1, crc32/1, adler32/1, sha256/1,
-         sha1/1, hmac_sha1/2, pbkdf2_hmac_sha1/4]).
+         sha1/1, hmac_sha1/2, pbkdf2_hmac_sha1/4,
+         has_zstd/0, zstd_compress/1, zstd_decompress/1]).
 
 hex(B) -> binary:encode_hex(B).
 unhex(H) -> binary:decode_hex(H).
@@ -28,3 +29,7 @@ sha1(H) -> hex(crypto:hash(sha, unhex(H))).
 hmac_sha1(K, D) -> hex(crypto:mac(hmac, sha, unhex(K), unhex(D))).
 pbkdf2_hmac_sha1(P, S, Iter, Len) ->
     hex(crypto:pbkdf2_hmac(sha, unhex(P), unhex(S), Iter, Len)).
+has_zstd() -> code:ensure_loaded(zstd) =:= {module, zstd}.
+zstd_compress(H) -> hex(iolist_to_binary(zstd:compress(unhex(H)))).
+zstd_decompress(H) ->
+    guard(fun() -> iolist_to_binary(zstd:decompress(unhex(H))) end).

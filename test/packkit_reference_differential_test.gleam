@@ -1,11 +1,14 @@
 //// Differential tests against independent implementations of the same
-//// formats: OTP's zlib, `erlang:crc32` / `adler32` and `crypto` on the
+//// formats: OTP's zlib and zstd, `erlang:crc32` / `adler32` and `crypto` on the
 //// Erlang target, Node's zlib and crypto on JavaScript. Random inputs mix
 //// arbitrary bytes with runs and repeated phrases so the LZ77 match finder
 //// and both Huffman modes are exercised.
 ////
 //// - Everything packkit's DEFLATE, zlib and gzip encoders write, the
 ////   reference inflates to the original bytes.
+//// - The reference decodes packkit's Zstandard frames too, on OTP 28 and
+////   Node 22.15 or later. Older runtimes have no zstd and check only that
+////   packkit reads its own frames.
 //// - Everything the reference compresses, packkit decodes to the original.
 //// - The checksums and hashes agree byte for byte.
 
@@ -44,6 +47,18 @@ fn ref_raw_deflate(hex: String) -> String
 @external(erlang, "packkit_reference_ffi", "raw_inflate")
 @external(javascript, "./packkit_reference_ffi.mjs", "raw_inflate")
 fn ref_raw_inflate(hex: String) -> Result(String, Nil)
+
+@external(erlang, "packkit_reference_ffi", "has_zstd")
+@external(javascript, "./packkit_reference_ffi.mjs", "has_zstd")
+fn ref_has_zstd() -> Bool
+
+@external(erlang, "packkit_reference_ffi", "zstd_compress")
+@external(javascript, "./packkit_reference_ffi.mjs", "zstd_compress")
+fn ref_zstd_compress(hex: String) -> String
+
+@external(erlang, "packkit_reference_ffi", "zstd_decompress")
+@external(javascript, "./packkit_reference_ffi.mjs", "zstd_decompress")
+fn ref_zstd_decompress(hex: String) -> Result(String, Nil)
 
 @external(erlang, "packkit_reference_ffi", "crc32")
 @external(javascript, "./packkit_reference_ffi.mjs", "crc32")
@@ -165,6 +180,77 @@ pub fn gzip_matches_reference_both_ways_test() -> Nil {
     assert ref_gunzip(hex(ours)) == Ok(hex(data))
     assert packkit.decompress(theirs, with: codec.Gzip) == Ok(data)
   })
+}
+
+/// Slices of one random phrase in random order: dozens of matches whose
+/// lengths and offsets are spread over many codes.
+fn slices_gen() -> Generator(BitArray) {
+  generator.tuple2(
+    generator.bit_array(bytes: generator.range(from: 64, to: 64)),
+    generator.list_of(
+      generator.tuple2(
+        generator.int(generator.range(from: 0, to: 24)),
+        generator.frequency([
+          #(2, generator.element_of([3, 5, 8])),
+          #(3, generator.int(generator.range(from: 3, to: 40))),
+        ]),
+      ),
+      length: generator.range(from: 0, to: 80),
+    ),
+  )
+  |> generator.map(fn(t) {
+    let #(phrase, slices) = t
+    let slices =
+      list.map(slices, fn(slice) {
+        let assert Ok(piece) = bit_array.slice(phrase, slice.0, slice.1)
+        piece
+      })
+    bit_array.concat([phrase, ..slices])
+  })
+}
+
+// Few shrink steps, so that a failure is reported before eunit's limit of 5
+// seconds per test.
+fn zstd_config(runs runs: Int) -> metamon.Config {
+  metamon.Config(..property_config.config(), runs:, shrink_limit: 20)
+}
+
+fn check_zstd(data: BitArray) -> Nil {
+  let assert Ok(ours) = packkit.compress(data, with: codec.Zstd)
+  assert packkit.decompress(ours, with: codec.Zstd) == Ok(data)
+  case ref_has_zstd() {
+    False -> Nil
+    True -> {
+      assert ref_zstd_decompress(hex(ours)) == Ok(hex(data))
+      let assert Ok(theirs) = unhex(ref_zstd_compress(hex(data)))
+      assert packkit.decompress(theirs, with: codec.Zstd) == Ok(data)
+    }
+  }
+}
+
+pub fn zstd_matches_reference_both_ways_test() -> Nil {
+  let data = generator.frequency([#(1, payload_gen()), #(1, slices_gen())])
+  metamon.forall_with(zstd_config(runs: 100), data, check_zstd)
+}
+
+/// A first block that repeats a short phrase leaves its length as the
+/// repeated offset for the block after it.
+pub fn zstd_blocks_match_reference_both_ways_test() -> Nil {
+  // The encoder cuts its input into blocks of 16383 bytes.
+  let first_block =
+    generator.bit_array(bytes: generator.range(from: 1, to: 9))
+    |> generator.map(fn(phrase) {
+      let assert Ok(block) =
+        repeat(phrase, 16_383) |> bit_array.slice(at: 0, take: 16_383)
+      block
+    })
+  let data =
+    generator.tuple2(
+      first_block,
+      generator.frequency([#(1, payload_gen()), #(1, slices_gen())]),
+    )
+    |> generator.map(fn(t) { bit_array.append(t.0, t.1) })
+  metamon.forall_with(zstd_config(runs: 20), data, check_zstd)
 }
 
 pub fn checksums_match_reference_test() -> Nil {

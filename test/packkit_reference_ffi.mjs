@@ -1,5 +1,5 @@
 // Reference implementations for test/packkit_reference_differential_test.gleam:
-// Node's zlib and crypto. Bytes cross the boundary as upper-case hex strings
+// Node's zlib (zstd since Node 22.15) and crypto. Bytes cross the boundary as upper-case hex strings
 // so this file does not depend on the runtime representation of Gleam bit
 // arrays.
 import * as zlib from "node:zlib";
@@ -23,6 +23,10 @@ export const gzip = (h) => hex(zlib.gzipSync(unhex(h)));
 export const gunzip = (h) => guard(() => zlib.gunzipSync(unhex(h)));
 export const raw_deflate = (h) => hex(zlib.deflateRawSync(unhex(h)));
 export const raw_inflate = (h) => guard(() => zlib.inflateRawSync(unhex(h)));
+export const has_zstd = () => typeof zlib.zstdCompressSync === "function";
+export const zstd_compress = (h) => hex(zlib.zstdCompressSync(unhex(h)));
+export const zstd_decompress = (h) =>
+  guard(() => zlib.zstdDecompressSync(unhex(h)));
 export const crc32 = (h) => zlib.crc32(unhex(h));
 
 export function adler32(h) {
