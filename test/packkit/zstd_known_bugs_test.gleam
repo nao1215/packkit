@@ -2,7 +2,7 @@
 //// input.
 ////
 //// - The repeated offsets carry over from one block of a frame to the next
-////   (RFC 8878 section 3.1.1.5), but the encoder started every block from
+////   (RFC 8478 section 3.1.1.5), but the encoder started every block from
 ////   the initial 1, 4 and 8.
 //// - Rounding rare symbols of an FSE table up to one state could take more
 ////   states than the most frequent symbol had, which left that symbol with

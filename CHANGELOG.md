@@ -9,6 +9,7 @@ The `Unreleased` section is the staging area for post-release changes
 
 ### Fixed
 
+- `packkit.compress` with `codec.Zstd`, and ZIP entries stored with Zstandard, wrote a corrupt frame for some inputs longer than 16383 bytes, because each block after the first assumed the wrong recent match offsets. Decompressing it failed or returned different bytes. The frame now decodes to the original data.
 - `packkit.compress` with `codec.Zstd`, and ZIP entries stored with Zstandard, wrote a corrupt frame for data with many matches of which most lengths were rare. A 651-byte input was enough. Decompressing it failed or returned different bytes. The frame now decodes to the original data.
 
 ## [0.6.1] - 2026-12-02

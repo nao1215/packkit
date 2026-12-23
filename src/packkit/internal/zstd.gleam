@@ -137,13 +137,16 @@ pub fn frame_header_for_size(size: Int) -> Result(BitArray, codec.CodecError) {
 fn build_raw_blocks(bytes: BitArray, total: Int) -> BitArray {
   case total {
     0 -> block_header(0, 0, True)
-    _ -> emit_raw_blocks_loop(bytes, total, <<>>)
+    _ -> emit_raw_blocks_loop(bytes, total, initial_block_state.reps, <<>>)
   }
 }
 
+// `reps` are the repeated offsets the decoder holds when it reaches the
+// next block.
 fn emit_raw_blocks_loop(
   remaining_bytes: BitArray,
   remaining_size: Int,
+  reps: #(Int, Int, Int),
   acc: BitArray,
 ) -> BitArray {
   case remaining_size {
@@ -152,10 +155,12 @@ fn emit_raw_blocks_loop(
       let chunk_size = int.min(n, max_block_chunk)
       let is_last = chunk_size == n
       let #(chunk, rest) = bytes.split_at(remaining_bytes, chunk_size)
-      let chunk_block = pick_best_block(chunk, chunk_size, is_last)
+      let #(chunk_block, reps) =
+        pick_best_block(chunk, chunk_size, is_last, reps)
       emit_raw_blocks_loop(
         rest,
         remaining_size - chunk_size,
+        reps,
         bit_array.concat([acc, chunk_block]),
       )
     }
@@ -164,12 +169,15 @@ fn emit_raw_blocks_loop(
 
 /// Encode one chunk and return the smallest block representation: Raw,
 /// RLE (when the chunk is one repeating byte), a Compressed_Block of
-/// Huffman-coded literals, or a Compressed_Block of LZ77 sequences.
+/// Huffman-coded literals, or a Compressed_Block of LZ77 sequences.  Also
+/// returns the repeated offsets after the block, which only a block of
+/// sequences changes.
 fn pick_best_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
-) -> BitArray {
+  reps: #(Int, Int, Int),
+) -> #(BitArray, #(Int, Int, Int)) {
   let raw_block =
     bit_array.concat([
       block_header(chunk_size, 0, is_last),
@@ -201,18 +209,23 @@ fn pick_best_block(
   // trying when there's enough input to amortise the ~10-byte FSE
   // bitstream overhead.
   let seq_block = case chunk_size >= 4 {
-    True -> try_sequences_block(chunk, chunk_size, is_last)
+    True -> try_sequences_block(chunk, chunk_size, is_last, reps)
     False -> None
   }
 
   // On a tie the earlier one wins.
-  pick_smallest([
-    seq_block,
-    huff_4stream_block,
-    huff_block,
-    Some(raw_block),
-    rle_block,
-  ])
+  let smallest =
+    pick_smallest([
+      option.map(seq_block, fn(candidate) { candidate.0 }),
+      huff_4stream_block,
+      huff_block,
+      Some(raw_block),
+      rle_block,
+    ])
+  case seq_block {
+    Some(#(block, next_reps)) if block == smallest -> #(smallest, next_reps)
+    _ -> #(smallest, reps)
+  }
 }
 
 fn pick_smallest(candidates: List(Option(BitArray))) -> BitArray {
@@ -1220,9 +1233,10 @@ fn of_to_code(raw_offset: Int) -> Int {
 }
 
 // Walk `sequences` in input order, threading the running rep-offset
-// triple (per RFC 8478 §3.1.1.5 — initial `(1, 4, 8)` per frame),
-// and produce the per-sequence FSE code + extra-bits tuples ready
-// for the backward bitstream loop.  Each match's real distance is
+// triple (per RFC 8478 §3.1.1.5, initial `(1, 4, 8)` per frame and
+// carried over from block to block), and produce the per-sequence FSE
+// code + extra-bits tuples ready for the backward bitstream loop,
+// with the triple after the last sequence.  Each match's real distance is
 // reduced to `raw_offset = 1/2/3` when it matches an entry in the
 // rep ring; otherwise it falls back to `real_distance + 3`.  The
 // rotation rules are split by `literal_length == 0` because that
@@ -1233,9 +1247,9 @@ fn compute_seq_codes(
   sequences: List(ZstdSequence),
   rep: #(Int, Int, Int),
   acc: List(#(Int, Int, Int, Int, Int, Int)),
-) -> List(#(Int, Int, Int, Int, Int, Int)) {
+) -> #(List(#(Int, Int, Int, Int, Int, Int)), #(Int, Int, Int)) {
   case sequences {
-    [] -> list.reverse(acc)
+    [] -> #(list.reverse(acc), rep)
     [seq, ..rest] -> {
       let ll_code = ll_to_code(seq.literal_length)
       let ml_code = ml_to_code(seq.match_length)
@@ -1652,19 +1666,21 @@ fn encode_sequences_count(num: Int) -> BitArray {
 }
 
 /// Try emitting `chunk` as a Compressed_Block with LZ77 sequences.
-/// Returns None when the match finder finds no matches.
+/// `reps` are the repeated offsets before the block; the ones after it are
+/// returned with it.  Returns None when the match finder finds no matches.
 fn try_sequences_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
-) -> Option(BitArray) {
+  reps: #(Int, Int, Int),
+) -> Option(#(BitArray, #(Int, Int, Int))) {
   let #(sequences, literals) = build_zstd_sequences(chunk, chunk_size)
   use <- bool.guard(when: sequences == [], return: None)
   let num_sequences = list.length(sequences)
   let literals_section =
     encode_literals_section_choice(literals, bit_array.byte_size(literals))
   let count_bytes = encode_sequences_count(num_sequences)
-  let seq_codes = compute_seq_codes(sequences, #(1, 4, 8), [])
+  let #(seq_codes, next_reps) = compute_seq_codes(sequences, reps, [])
   // Predefined_Mode has a mode byte of 0 and no table descriptions, and
   // works for every input.
   let predefined =
@@ -1691,7 +1707,7 @@ fn try_sequences_block(
       pick_smallest([Some(predefined), fse_compressed]),
     ])
   let header = block_header(bit_array.byte_size(block_body), 2, is_last)
-  Some(<<header:bits, block_body:bits>>)
+  Some(#(<<header:bits, block_body:bits>>, next_reps))
 }
 
 // Pick the cheapest literals-section representation for the given
