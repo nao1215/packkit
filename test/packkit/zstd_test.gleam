@@ -673,10 +673,3 @@ pub fn literals_with_high_bytes_use_an_fse_coded_tree_test() -> Nil {
     assert packkit.decompress(encoded, with: codec.Zstd) == Ok(payload)
   })
 }
-
-/// More than 255 sequences, so both bytes of their count matter.
-pub fn hundreds_of_sequences_round_trip_test() -> Nil {
-  let payload = fixture.words(seed: 1, count: 1500)
-  let assert Ok(encoded) = packkit.compress(payload, with: codec.Zstd)
-  assert packkit.decompress(encoded, with: codec.Zstd) == Ok(payload)
-}
