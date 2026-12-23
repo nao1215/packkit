@@ -277,50 +277,17 @@ fn validate_counts(
 }
 
 fn sort_symbols_by_length(lengths: List(Int)) -> List(Int) {
-  let pairs = enumerate_lengths(lengths, 0, [])
-  // For each length L (1..15), append the symbols (in input order) with
-  // that length.  This produces symbols sorted first by length, then by
-  // symbol number, which matches the canonical Huffman ordering.
-  bucket_sort_symbols(pairs, 1, [])
+  // Sorted first by length, then by symbol number, which is the canonical
+  // Huffman ordering.
+  positive_lengths(lengths)
+  |> list.sort(fn(a, b) { int.compare(a.1, b.1) })
+  |> list.map(fn(pair) { pair.0 })
 }
 
-fn enumerate_lengths(
-  lengths: List(Int),
-  index: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case lengths {
-    [] -> list.reverse(acc)
-    [length, ..rest] ->
-      enumerate_lengths(rest, index + 1, [#(index, length), ..acc])
-  }
-}
-
-fn bucket_sort_symbols(
-  pairs: List(#(Int, Int)),
-  length: Int,
-  acc: List(Int),
-) -> List(Int) {
-  case length > max_bits {
-    True -> list.reverse(acc)
-    False -> {
-      let bucket =
-        list.filter_map(pairs, fn(pair) {
-          case pair.1 == length {
-            True -> Ok(pair.0)
-            False -> Error(Nil)
-          }
-        })
-      bucket_sort_symbols(pairs, length + 1, prepend_reversed(bucket, acc))
-    }
-  }
-}
-
-fn prepend_reversed(values: List(Int), acc: List(Int)) -> List(Int) {
-  case values {
-    [] -> acc
-    [head, ..rest] -> prepend_reversed(rest, [head, ..acc])
-  }
+// Pairs each symbol that has a code with its length, in symbol order.
+fn positive_lengths(lengths: List(Int)) -> List(#(Int, Int)) {
+  list.index_map(lengths, fn(length, symbol) { #(symbol, length) })
+  |> list.filter(fn(pair) { pair.1 > 0 })
 }
 
 fn decode_symbol(
@@ -895,113 +862,39 @@ fn distance_base() -> List(Int) {
 // -- fixed-Huffman encoder ----------------------------------------------
 
 fn encode_huffman(bytes: BitArray) -> BitArray {
-  let size = bit_array.byte_size(bytes)
-  case size {
-    0 -> {
-      let writer =
-        new_writer()
-        |> write_bits(1, 1)
-        |> write_bits(1, 2)
-        |> write_fixed_literal_code(256)
-      flush_writer(writer)
-    }
-    _ -> {
-      let byte_table = lz77.table(bytes)
-      let writer =
-        new_writer()
-        |> write_bits(1, 1)
-        |> write_bits(1, 2)
-      let writer = emit_lz77(byte_table, size, 0, dict.new(), writer)
-      let writer = write_fixed_literal_code(writer, 256)
-      flush_writer(writer)
-    }
-  }
+  encode_fixed_block(
+    collect_lz77_tokens(
+      lz77.table(bytes),
+      bit_array.byte_size(bytes),
+      0,
+      dict.new(),
+      [],
+    ),
+  )
 }
 
-fn emit_lz77(
-  table: dict.Dict(Int, Int),
-  size: Int,
-  pos: Int,
-  hashes: dict.Dict(Int, Int),
-  writer: Writer,
-) -> Writer {
-  case pos >= size {
-    True -> writer
-    False ->
-      case pos + min_match_length > size {
-        True -> {
-          let writer =
-            write_fixed_literal_code(writer, lz77.table_at(table, pos))
-          emit_lz77(table, size, pos + 1, hashes, writer)
-        }
-        False -> {
-          let b0 = lz77.table_at(table, pos)
-          let b1 = lz77.table_at(table, pos + 1)
-          let b2 = lz77.table_at(table, pos + 2)
-          let key = lz77.hash3(b0, b1, b2)
-          case dict.get(hashes, key) {
-            Error(_) -> {
-              let writer = write_fixed_literal_code(writer, b0)
-              emit_lz77(
-                table,
-                size,
-                pos + 1,
-                dict.insert(hashes, key, pos),
-                writer,
-              )
-            }
-            Ok(prev) -> {
-              let distance = pos - prev
-              case distance <= 0 || distance > max_window {
-                True -> {
-                  let writer = write_fixed_literal_code(writer, b0)
-                  emit_lz77(
-                    table,
-                    size,
-                    pos + 1,
-                    dict.insert(hashes, key, pos),
-                    writer,
-                  )
-                }
-                False -> {
-                  let match =
-                    lz77.table_match_length(
-                      table,
-                      prev,
-                      pos,
-                      int.min(size, pos + max_match_length),
-                      0,
-                    )
-                  case match >= min_match_length {
-                    True -> {
-                      let writer = write_match(writer, match, distance)
-                      let next_hashes =
-                        insert_hashes_in_range(
-                          table,
-                          dict.insert(hashes, key, pos),
-                          pos + 1,
-                          pos + match - 1,
-                          size,
-                        )
-                      emit_lz77(table, size, pos + match, next_hashes, writer)
-                    }
-                    False -> {
-                      let writer = write_fixed_literal_code(writer, b0)
-                      emit_lz77(
-                        table,
-                        size,
-                        pos + 1,
-                        dict.insert(hashes, key, pos),
-                        writer,
-                      )
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+fn encode_fixed_block(tokens: List(Token)) -> BitArray {
+  new_writer()
+  |> write_bits(1, 1)
+  |> write_bits(1, 2)
+  |> write_fixed_tokens(tokens)
+  |> write_fixed_literal_code(256)
+  |> flush_writer
+}
+
+fn write_fixed_tokens(writer: Writer, tokens: List(Token)) -> Writer {
+  case tokens {
+    [] -> writer
+    [TokLit(value), ..rest] ->
+      write_fixed_tokens(write_fixed_literal_code(writer, value), rest)
+    [TokMatch(length:, distance:), ..rest] -> {
+      let #(symbol, extra_bits, extra) = length_code(length)
+      let writer = write_fixed_literal_code(writer, symbol)
+      let writer = write_bits(writer, extra, extra_bits)
+      let #(symbol, extra_bits, extra) = distance_code(distance)
+      let writer = write_fixed_distance_code(writer, symbol)
+      write_fixed_tokens(write_bits(writer, extra, extra_bits), rest)
+    }
   }
 }
 
@@ -1030,16 +923,6 @@ fn insert_hashes_in_range(
       )
     }
   }
-}
-
-fn write_match(writer: Writer, length: Int, distance: Int) -> Writer {
-  let #(length_sym, length_extra_count, length_extra_value) =
-    length_code(length)
-  let writer = write_fixed_literal_code(writer, length_sym)
-  let writer = write_bits(writer, length_extra_value, length_extra_count)
-  let #(dist_sym, dist_extra_count, dist_extra_value) = distance_code(distance)
-  let writer = write_fixed_distance_code(writer, dist_sym)
-  write_bits(writer, dist_extra_value, dist_extra_count)
 }
 
 fn length_code(length: Int) -> #(Int, Int, Int) {
@@ -1265,7 +1148,7 @@ fn encode_dynamic_or_fixed(bytes: BitArray) -> BitArray {
       let tokens = collect_lz77_tokens(table, size, 0, dict.new(), [])
       case build_dynamic_block(tokens) {
         Ok(bytes) -> bytes
-        Error(Nil) -> encode_huffman(bytes)
+        Error(Nil) -> encode_fixed_block(tokens)
       }
     }
   }
@@ -1552,9 +1435,7 @@ fn build_dynamic_block(tokens: List(Token)) -> Result(BitArray, Nil) {
 
 // Symbols with length 0 have no code.
 fn canonical_codes(lengths: List(Int)) -> dict.Dict(Int, #(Int, Int)) {
-  enumerate_lengths(lengths, 0, [])
-  |> list.filter(fn(pair) { pair.1 > 0 })
-  |> huf.canonical_codes
+  positive_lengths(lengths) |> huf.canonical_codes
 }
 
 fn emit_dynamic_block(

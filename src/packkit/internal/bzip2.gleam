@@ -307,15 +307,8 @@ fn read_selectors(
   remaining: Int,
   num_tables: Int,
 ) -> Result(#(List(Int), Reader), codec.CodecError) {
-  let stack = init_selector_stack(num_tables, 0, [])
+  let stack = list_range(0, num_tables - 1, [])
   read_selectors_loop(reader, remaining, stack, [])
-}
-
-fn init_selector_stack(num: Int, index: Int, acc: List(Int)) -> List(Int) {
-  case index >= num {
-    True -> list.reverse(acc)
-    False -> init_selector_stack(num, index + 1, [index, ..acc])
-  }
 }
 
 fn read_selectors_loop(
@@ -395,9 +388,8 @@ fn read_huffman_tables_loop(
       use #(lengths, reader) <- result.try(
         read_table_lengths(reader, alphabet_size, initial, []),
       )
-      use table <- result.try(build_huffman_table(lengths))
       read_huffman_tables_loop(reader, remaining - 1, alphabet_size, [
-        table,
+        build_huffman_table(lengths),
         ..acc
       ])
     }
@@ -443,40 +435,31 @@ fn adjust_length(
   }
 }
 
-fn build_huffman_table(
-  lengths: List(Int),
-) -> Result(HuffmanTable, codec.CodecError) {
-  let pairs = enumerate_lengths(lengths, 0, [])
-  let min_length = find_min_length(lengths, 21)
-  let max_length = find_max_length(lengths, 0)
-  use <- bool.guard(
-    when: min_length < 1 || max_length > max_code_length || max_length < 1,
-    return: Error(codec.InvalidData(
-      message: "bzip2 huffman length out of range",
-    )),
-  )
-  let sorted = sort_pairs_by_length(pairs, min_length, max_length, [])
+// `read_table_lengths` has checked that every length is between 1 and
+// `max_code_length`, and the alphabet has at least three symbols.
+fn build_huffman_table(lengths: List(Int)) -> HuffmanTable {
+  let sorted =
+    list.index_map(lengths, fn(length, symbol) { #(symbol, length) })
+    |> list.sort(fn(a, b) { int.compare(a.1, b.1) })
   let acc =
-    BuildAcc(
-      base: dict.new(),
-      limit: dict.new(),
-      symbols: dict.new(),
-      symbol_index: 0,
-      code: 0,
-      prev_length: 0,
+    canonical_loop(
+      sorted,
+      BuildAcc(
+        base: dict.new(),
+        limit: dict.new(),
+        symbols: dict.new(),
+        symbol_index: 0,
+        code: 0,
+        prev_length: 0,
+      ),
     )
-  let acc = canonical_loop(sorted, acc)
-  let final_limit = case acc.prev_length {
-    0 -> acc.limit
-    _ -> dict.insert(acc.limit, acc.prev_length, acc.code - 1)
-  }
-  Ok(HuffmanTable(
-    min_length: min_length,
-    max_length: max_length,
+  HuffmanTable(
+    min_length: list.fold(lengths, max_code_length, int.min),
+    max_length: acc.prev_length,
     base: acc.base,
-    limit: final_limit,
+    limit: dict.insert(acc.limit, acc.prev_length, acc.code - 1),
     symbols: acc.symbols,
-  ))
+  )
 }
 
 type BuildAcc {
@@ -529,78 +512,6 @@ fn canonical_loop(sorted: List(#(Int, Int)), acc: BuildAcc) -> BuildAcc {
         ),
       )
     }
-  }
-}
-
-fn enumerate_lengths(
-  lengths: List(Int),
-  index: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case lengths {
-    [] -> list.reverse(acc)
-    [head, ..rest] ->
-      enumerate_lengths(rest, index + 1, [#(index, head), ..acc])
-  }
-}
-
-fn find_min_length(lengths: List(Int), best: Int) -> Int {
-  case lengths {
-    [] ->
-      case best {
-        21 -> 1
-        _ -> best
-      }
-    [head, ..rest] -> {
-      let best = case head < best {
-        True -> head
-        False -> best
-      }
-      find_min_length(rest, best)
-    }
-  }
-}
-
-fn find_max_length(lengths: List(Int), best: Int) -> Int {
-  case lengths {
-    [] -> best
-    [head, ..rest] -> {
-      let best = case head > best {
-        True -> head
-        False -> best
-      }
-      find_max_length(rest, best)
-    }
-  }
-}
-
-fn sort_pairs_by_length(
-  pairs: List(#(Int, Int)),
-  length: Int,
-  max_length: Int,
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case length > max_length {
-    True -> list.reverse(acc)
-    False -> {
-      let bucket = list.filter(pairs, fn(pair) { pair.1 == length })
-      sort_pairs_by_length(
-        pairs,
-        length + 1,
-        max_length,
-        prepend_reversed(bucket, acc),
-      )
-    }
-  }
-}
-
-fn prepend_reversed(
-  values: List(#(Int, Int)),
-  acc: List(#(Int, Int)),
-) -> List(#(Int, Int)) {
-  case values {
-    [] -> acc
-    [head, ..rest] -> prepend_reversed(rest, [head, ..acc])
   }
 }
 
@@ -1266,8 +1177,8 @@ fn compare_loop(
   case offset >= n {
     True -> order.Eq
     False -> {
-      let ba = byte_at_index(table, mod_index(a + offset, n))
-      let bb = byte_at_index(table, mod_index(b + offset, n))
+      let ba = byte_at_index(table, { a + offset } % n)
+      let bb = byte_at_index(table, { b + offset } % n)
       case ba == bb {
         True -> compare_loop(table, n, a, b, offset + 1)
         False -> int.compare(ba, bb)
@@ -1283,19 +1194,6 @@ fn byte_at_index(table: dict.Dict(Int, Int), index: Int) -> Int {
   }
 }
 
-fn mod_index(value: Int, n: Int) -> Int {
-  case n {
-    0 -> 0
-    _ -> {
-      let r = value - { value / n } * n
-      case r < 0 {
-        True -> r + n
-        False -> r
-      }
-    }
-  }
-}
-
 fn build_l_dict(
   sorted: List(Int),
   table: dict.Dict(Int, Int),
@@ -1306,7 +1204,7 @@ fn build_l_dict(
   case sorted {
     [] -> acc
     [head, ..rest] -> {
-      let byte = byte_at_index(table, mod_index(head + n - 1, n))
+      let byte = byte_at_index(table, { head + n - 1 } % n)
       build_l_dict(rest, table, n, index + 1, dict.insert(acc, index, byte))
     }
   }
@@ -1422,7 +1320,7 @@ fn build_huffman_lengths(
 ) -> dict.Dict(Int, Int) {
   let freq = huf.count_symbols(symbols)
   let freq = pad_min_frequencies(freq, 0, alphabet_size)
-  package_merge_lengths(freq, alphabet_size, 17)
+  limited_code_lengths(freq, 17)
 }
 
 fn pad_min_frequencies(
@@ -1445,20 +1343,28 @@ fn pad_min_frequencies(
 // Simple length-limited Huffman via repeated rebalancing.  For small
 // alphabets (≤ 258) this terminates quickly and produces a valid
 // canonical code that respects the bzip2 length cap of 17.
-fn package_merge_lengths(
+fn limited_code_lengths(
   freq: dict.Dict(Int, Int),
-  alphabet_size: Int,
   max_length: Int,
 ) -> dict.Dict(Int, Int) {
-  let lengths = compute_huffman_lengths(freq, alphabet_size)
-  case max_length_in_dict(lengths, 0, alphabet_size, 0) > max_length {
+  let lengths =
+    dict.to_list(freq)
+    |> list.map(fn(pair) { #(pair.1, pair.0) })
+    // Of two equally frequent symbols, the higher one is merged first.
+    |> list.sort(fn(a, b) {
+      case int.compare(a.0, b.0) {
+        order.Eq -> int.compare(b.1, a.1)
+        other -> other
+      }
+    })
+    |> huf.code_lengths
+  let longest =
+    dict.fold(lengths, 0, fn(longest, _symbol, length) {
+      int.max(longest, length)
+    })
+  case longest > max_length {
     False -> lengths
-    True ->
-      package_merge_lengths(
-        flatten_frequencies(freq),
-        alphabet_size,
-        max_length,
-      )
+    True -> limited_code_lengths(flatten_frequencies(freq), max_length)
   }
 }
 
@@ -1475,218 +1381,34 @@ fn flatten_frequencies(freq: dict.Dict(Int, Int)) -> dict.Dict(Int, Int) {
   })
 }
 
-fn max_length_in_dict(
-  lengths: dict.Dict(Int, Int),
-  symbol: Int,
-  alphabet_size: Int,
-  best: Int,
-) -> Int {
-  case symbol >= alphabet_size {
-    True -> best
-    False -> {
-      let len = case dict.get(lengths, symbol) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      let best = case len > best {
-        True -> len
-        False -> best
-      }
-      max_length_in_dict(lengths, symbol + 1, alphabet_size, best)
-    }
-  }
-}
-
-// Standard Huffman tree builder using node merging.
-fn compute_huffman_lengths(
-  freq: dict.Dict(Int, Int),
-  alphabet_size: Int,
-) -> dict.Dict(Int, Int) {
-  let nodes = build_leaves(freq, 0, alphabet_size, [])
-  let merged_root = merge_nodes(nodes)
-  collect_lengths(merged_root, 0, dict.new())
-}
-
-type HuffNode {
-  HuffLeaf(symbol: Int, weight: Int)
-  HuffInternal(weight: Int, left: HuffNode, right: HuffNode)
-}
-
-fn build_leaves(
-  freq: dict.Dict(Int, Int),
-  symbol: Int,
-  alphabet_size: Int,
-  acc: List(HuffNode),
-) -> List(HuffNode) {
-  case symbol >= alphabet_size {
-    True -> acc
-    False -> {
-      let weight = case dict.get(freq, symbol) {
-        Ok(v) -> v
-        Error(_) -> 0
-      }
-      build_leaves(freq, symbol + 1, alphabet_size, [
-        HuffLeaf(symbol: symbol, weight: weight),
-        ..acc
-      ])
-    }
-  }
-}
-
-fn merge_nodes(nodes: List(HuffNode)) -> HuffNode {
-  case nodes {
-    [single] -> single
-    _ -> {
-      let sorted =
-        list.sort(nodes, fn(a, b) {
-          int.compare(node_weight(a), node_weight(b))
-        })
-      case sorted {
-        [a, b, ..rest] ->
-          merge_nodes([
-            HuffInternal(
-              weight: node_weight(a) + node_weight(b),
-              left: a,
-              right: b,
-            ),
-            ..rest
-          ])
-        _ -> HuffLeaf(symbol: 0, weight: 0)
-      }
-    }
-  }
-}
-
-fn node_weight(node: HuffNode) -> Int {
-  case node {
-    HuffLeaf(_, w) -> w
-    HuffInternal(w, _, _) -> w
-  }
-}
-
-fn collect_lengths(
-  node: HuffNode,
-  depth: Int,
-  acc: dict.Dict(Int, Int),
-) -> dict.Dict(Int, Int) {
-  case node {
-    HuffLeaf(symbol, _) -> {
-      let depth = case depth {
-        0 -> 1
-        _ -> depth
-      }
-      dict.insert(acc, symbol, depth)
-    }
-    HuffInternal(_, left, right) -> {
-      let acc = collect_lengths(left, depth + 1, acc)
-      collect_lengths(right, depth + 1, acc)
-    }
-  }
-}
-
 // -- block emission -----------------------------------------------------
 
 fn emit_symbol_map(writer: Writer, unique: List(Int)) -> Writer {
-  let group_dict = bytes_to_group_dict(unique, dict.new())
-  let group_used = compute_group_used(group_dict, 0, dict.new())
-  let writer = emit_group_high(writer, group_used, 0)
-  emit_group_bitmaps(writer, group_used, group_dict, 0)
+  let used_groups = list.map(unique, fn(byte) { byte / 16 })
+  let writer = emit_presence_bits(writer, used_groups, 0, 15)
+  list.unique(used_groups)
+  |> list.fold(writer, fn(writer, group) {
+    emit_presence_bits(writer, unique, group * 16, group * 16 + 15)
+  })
 }
 
-fn bytes_to_group_dict(
-  bytes: List(Int),
-  acc: dict.Dict(Int, List(Int)),
-) -> dict.Dict(Int, List(Int)) {
-  case bytes {
-    [] -> acc
-    [b, ..rest] -> {
-      let group = b / 16
-      let existing = case dict.get(acc, group) {
-        Ok(v) -> v
-        Error(_) -> []
-      }
-      bytes_to_group_dict(rest, dict.insert(acc, group, [b, ..existing]))
-    }
-  }
-}
-
-fn compute_group_used(
-  group_dict: dict.Dict(Int, List(Int)),
-  group: Int,
-  acc: dict.Dict(Int, Bool),
-) -> dict.Dict(Int, Bool) {
-  case group >= 16 {
-    True -> acc
-    False -> {
-      let used = case dict.get(group_dict, group) {
-        Ok(_) -> True
-        Error(_) -> False
-      }
-      compute_group_used(group_dict, group + 1, dict.insert(acc, group, used))
-    }
-  }
-}
-
-fn emit_group_high(
+// Writes one bit per value from `value` to `last`: 1 when `present` holds
+// it.
+fn emit_presence_bits(
   writer: Writer,
-  group_used: dict.Dict(Int, Bool),
-  group: Int,
+  present: List(Int),
+  value: Int,
+  last: Int,
 ) -> Writer {
-  case group >= 16 {
+  case value > last {
     True -> writer
     False -> {
-      let bit = case dict.get(group_used, group) {
-        Ok(True) -> 1
-        _ -> 0
-      }
-      emit_group_high(write_bits_msb(writer, bit, 1), group_used, group + 1)
-    }
-  }
-}
-
-fn emit_group_bitmaps(
-  writer: Writer,
-  group_used: dict.Dict(Int, Bool),
-  group_dict: dict.Dict(Int, List(Int)),
-  group: Int,
-) -> Writer {
-  case group >= 16 {
-    True -> writer
-    False ->
-      case dict.get(group_used, group) {
-        Ok(True) -> {
-          let bytes = case dict.get(group_dict, group) {
-            Ok(v) -> v
-            Error(_) -> []
-          }
-          let writer = emit_bitmap_for_group(writer, bytes, group, 0)
-          emit_group_bitmaps(writer, group_used, group_dict, group + 1)
-        }
-        _ -> emit_group_bitmaps(writer, group_used, group_dict, group + 1)
-      }
-  }
-}
-
-fn emit_bitmap_for_group(
-  writer: Writer,
-  bytes: List(Int),
-  group: Int,
-  offset: Int,
-) -> Writer {
-  case offset >= 16 {
-    True -> writer
-    False -> {
-      let target = group * 16 + offset
-      let bit = case list.contains(bytes, target) {
+      let bit = case list.contains(present, value) {
         True -> 1
         False -> 0
       }
-      emit_bitmap_for_group(
-        write_bits_msb(writer, bit, 1),
-        bytes,
-        group,
-        offset + 1,
-      )
+      write_bits_msb(writer, bit, 1)
+      |> emit_presence_bits(present, value + 1, last)
     }
   }
 }
