@@ -293,27 +293,6 @@ fn decode_loop(
             )
             False -> #(table, state.free_ent)
           }
-          // The decoder must promote one iteration "earlier" than the encoder
-          // because of the classical LZW insertion off-by-one: encoder inserts
-          // the `(prefix, byte)` pair at the iter that writes the OLD prefix's
-          // code, while the decoder inserts `(prev_code, first_of_current_code)`
-          // at the iter that reads the current code — same final entries, but
-          // the decoder's `free_ent` lags one bump behind the encoder's view
-          // of the stream.  We check `free_ent >= max_code` so the decoder
-          // promotes between codes 254 and 255 (when the encoder pads), instead
-          // of between codes 255 and 256 (when the decoder's own free_ent would
-          // naturally exceed max_code).  Without this, a 256-unique-byte stream
-          // reads the encoder's 9-bit pad as a phantom literal code 0.
-          let promote =
-            new_free_ent >= state.max_code && state.n_bits < state.max_bits
-          let #(reader, n_bits, max_code) = case promote {
-            True -> #(
-              skip_to_block_boundary(reader, state.n_bits),
-              state.n_bits + 1,
-              max_code_for(state.n_bits + 1, state.max_bits),
-            )
-            False -> #(reader, state.n_bits, state.max_code)
-          }
           let new_state =
             DecodeState(
               ..state,
@@ -321,15 +300,45 @@ fn decode_loop(
               out_len:,
               table: new_table,
               free_ent: new_free_ent,
-              n_bits:,
-              max_code:,
               prev_code: code,
               has_prev: True,
             )
+          let #(new_state, reader) = promote_decoder_width(new_state, reader)
           decode_loop(reader, new_state, limits)
         }
       }
     }
+  }
+}
+
+/// The decoder must promote one iteration "earlier" than the encoder
+/// because of the classical LZW insertion off-by-one: encoder inserts
+/// the `(prefix, byte)` pair at the iter that writes the OLD prefix's
+/// code, while the decoder inserts `(prev_code, first_of_current_code)`
+/// at the iter that reads the current code — same final entries, but
+/// the decoder's `free_ent` lags one bump behind the encoder's view
+/// of the stream.  We check `free_ent >= max_code` so the decoder
+/// promotes between codes 254 and 255 (when the encoder pads), instead
+/// of between codes 255 and 256 (when the decoder's own free_ent would
+/// naturally exceed max_code).  Without this, a 256-unique-byte stream
+/// reads the encoder's 9-bit pad as a phantom literal code 0.
+fn promote_decoder_width(
+  state: DecodeState,
+  reader: Reader,
+) -> #(DecodeState, Reader) {
+  case state.free_ent >= state.max_code && state.n_bits < state.max_bits {
+    True -> {
+      let n_bits = state.n_bits + 1
+      #(
+        DecodeState(
+          ..state,
+          n_bits:,
+          max_code: max_code_for(n_bits, state.max_bits),
+        ),
+        skip_to_block_boundary(reader, state.n_bits),
+      )
+    }
+    False -> #(state, reader)
   }
 }
 
