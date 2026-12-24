@@ -92,6 +92,10 @@ You can also run individual steps:
   commit messages (`feat:`, `fix:`, `docs:`, `ci:`, `chore:`, ...).
 - One logical change per pull request.
 
+## AI assistants
+
+You may use an LLM to write a contribution. Do not add a `Co-authored-by:` trailer or a "Generated with" line for an AI tool. A pull request that has one is closed, because it shows this file was not read.
+
 ## License
 
 Contributions to this project are considered to be released under the
