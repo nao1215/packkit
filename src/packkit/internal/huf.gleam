@@ -371,6 +371,10 @@ fn read_fse_weights(
 
 const max_huff_log: Int = 12
 
+// A tree describes at most 256 byte values, and the last weight is derived
+// from the others (RFC 8478 §4.2.1.1), so a stream holds at most 255.
+const max_fse_weights: Int = 255
+
 fn decode_fse_weight_stream(bytes: BitArray) -> Result(List(Int), HufError) {
   // The weight FSE table caps accuracy_log at 6 and the weight
   // alphabet at HUF_TABLELOG_MAX = 12.
@@ -392,17 +396,25 @@ fn decode_fse_weight_stream(bytes: BitArray) -> Result(List(Int), HufError) {
     fse.read_backward_bits(reader, accuracy_log)
     |> result.map_error(HufBitstreamError),
   )
-  decode_fse_weight_pairs(table, reader, state_a, state_b, True, [])
+  decode_fse_weight_pairs(table, reader, state_a, state_b, True, 0, [])
 }
 
+// The end of the bitstream ends the weights.  A symbol that has every state
+// of the table reads no bits, so that end never comes; the limit on the
+// number of weights rejects such a table.  The last step adds two weights.
 fn decode_fse_weight_pairs(
   table: dict.Dict(Int, fse.StateEntry),
   reader: fse.BackwardReader,
   state_a: Int,
   state_b: Int,
   use_a: Bool,
+  count: Int,
   acc: List(Int),
 ) -> Result(List(Int), HufError) {
+  use <- bool.guard(
+    when: count + 2 > max_fse_weights,
+    return: Error(HufInvalidWeights(message: "huf: invalid weight stream")),
+  )
   let active_state = case use_a {
     True -> state_a
     False -> state_b
@@ -413,6 +425,7 @@ fn decode_fse_weight_pairs(
     state_a,
     state_b,
     use_a,
+    count,
     acc,
     active_state,
   )
@@ -424,6 +437,7 @@ fn finish_or_continue_weight_pair(
   state_a: Int,
   state_b: Int,
   use_a: Bool,
+  count: Int,
   acc: List(Int),
   active_state: Int,
 ) -> Result(List(Int), HufError) {
@@ -448,10 +462,15 @@ fn finish_or_continue_weight_pair(
         True -> #(next_state, state_b)
         False -> #(state_a, next_state)
       }
-      decode_fse_weight_pairs(table, new_reader, next_a, next_b, !use_a, [
-        symbol,
-        ..acc
-      ])
+      decode_fse_weight_pairs(
+        table,
+        new_reader,
+        next_a,
+        next_b,
+        !use_a,
+        count + 1,
+        [symbol, ..acc],
+      )
     }
   }
 }
