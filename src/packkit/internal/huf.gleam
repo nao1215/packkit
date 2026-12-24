@@ -111,9 +111,12 @@ fn weights_with_implied_last(
       let max_bits = fse.high_bit_position(weight_total) + 1
       let total = int.bitwise_shift_left(1, max_bits)
       let rest = total - weight_total
+      // The lookup table has 2^max_bits entries, so an unchecked depth would
+      // let a few weights of 15 build millions of them.
       case
         rest > 0
         && int.bitwise_shift_left(1, fse.high_bit_position(rest)) == rest
+        && max_bits <= max_huff_log
       {
         False -> Error(Nil)
         True -> {

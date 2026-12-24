@@ -57,6 +57,10 @@ const huffman_max_block_compressed: Int = 1024
 // jump table and shared Huffman tree count toward it.
 const huffman_4stream_max_compressed: Int = 16_383
 
+// Block_Maximum_Size (RFC 8478 §3.1.1.2.4): no block decodes to more, however
+// small the window.
+const max_block_output: Int = 131_072
+
 const huffman_max_tree_depth: Int = 11
 
 // Skip the Huffman path for very small chunks: the ~129-byte tree
@@ -2608,14 +2612,13 @@ fn apply_sequences_with_tables(
         ml_log,
         "match_length",
       ))
-      let prev_size = list.length(previous_output_rev)
       let #(rep0, rep1, rep2) = reps
       let ctx =
         SeqContext(
           literals: literals,
           literal_pos: 0,
           output_rev: previous_output_rev,
-          output_prev_size: prev_size,
+          room: max_block_output,
           rep0: rep0,
           rep1: rep1,
           rep2: rep2,
@@ -2637,7 +2640,8 @@ type SeqContext {
     literals: BitArray,
     literal_pos: Int,
     output_rev: List(Int),
-    output_prev_size: Int,
+    /// Bytes the sequences may still add to this block.
+    room: Int,
     rep0: Int,
     rep1: Int,
     rep2: Int,
@@ -2810,7 +2814,10 @@ fn decode_fse_distribution(
                 False,
                 charnum + extra,
                 max_symbol,
-                bytes.prepend_copies(0, extra, acc),
+                // Zeros past the last symbol change nothing, and a run can be
+                // millions of them.  One that ends in the alphabet has at
+                // most `max_symbol`, because it follows a count of zero.
+                bytes.prepend_copies(0, int.min(extra, max_symbol), acc),
                 label,
               )
             Error(reason) -> Error(reason)
@@ -2923,6 +2930,7 @@ fn decode_sequence(
     ctx_after_lit,
     actual_offset,
     match_length,
+    ctx.room - literal_length - match_length,
   ))
 
   // Update states if not the last sequence.
@@ -3040,17 +3048,26 @@ fn copy_literals(
   }
 }
 
+// `room` is what the block may still add after this match.
 fn copy_match(
   ctx: SeqContext,
   offset: Int,
   length: Int,
+  room: Int,
 ) -> Result(SeqContext, codec.CodecError) {
-  case copy_match_loop(ctx.output_rev, offset, length) {
-    Ok(output_rev) -> Ok(SeqContext(..ctx, output_rev:))
-    Error(Nil) ->
+  case room < 0 {
+    True ->
       Error(codec.InvalidData(
-        message: "zstd match offset exceeds emitted output",
+        message: "zstd block decodes to more than 128 KiB",
       ))
+    False ->
+      case copy_match_loop(ctx.output_rev, offset, length) {
+        Ok(output_rev) -> Ok(SeqContext(..ctx, output_rev:, room:))
+        Error(Nil) ->
+          Error(codec.InvalidData(
+            message: "zstd match offset exceeds emitted output",
+          ))
+      }
   }
 }
 
@@ -3103,24 +3120,12 @@ fn append_remaining_literals(ctx: SeqContext) -> BitArray {
   // `literal_pos` only moves past literals that were there, so it is
   // never past the end.
   let #(_, tail) = bytes.split_at(ctx.literals, ctx.literal_pos)
-  // ctx.output_rev now contains the previous blocks' bytes plus
-  // this block's bytes (most-recent first).  Trim the tail bytes
-  // that belong to previous blocks so we return only this block's
-  // payload.
-  let this_block_rev = list_drop_tail(ctx.output_rev, ctx.output_prev_size)
+  // ctx.output_rev now contains the previous blocks' bytes plus this
+  // block's bytes (most-recent first).  Keep the bytes that the sequences
+  // of this block added.
+  let this_block_rev = list.take(ctx.output_rev, max_block_output - ctx.room)
   let prefix = bytes.from_reversed_list(this_block_rev)
   bit_array.concat([prefix, tail])
-}
-
-/// Drop the `n` trailing elements from a list.  Used to strip the
-/// previous-blocks suffix off the running output buffer so only the
-/// current block's payload is returned.
-fn list_drop_tail(items: List(Int), n: Int) -> List(Int) {
-  let total = list.length(items)
-  case total - n {
-    keep if keep <= 0 -> []
-    keep -> list.take(items, keep)
-  }
 }
 
 fn decode_raw_block(
