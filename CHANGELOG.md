@@ -7,6 +7,8 @@ The `Unreleased` section is the staging area for post-release changes
 
 ## Unreleased
 
+## [0.6.2] - 2026-12-24
+
 ### Fixed
 
 - Decompressing a corrupt Zstandard frame of 19 bytes used memory until the Erlang VM stopped, and threw `RangeError` on JavaScript. It now returns `InvalidData`. Reading a ZIP entry stored with Zstandard had the same problem.
