@@ -57,6 +57,10 @@ const huffman_max_block_compressed: Int = 1024
 // jump table and shared Huffman tree count toward it.
 const huffman_4stream_max_compressed: Int = 16_383
 
+// Block_Maximum_Size (RFC 8478 §3.1.1.2.4): no block decodes to more, however
+// small the window.
+const max_block_output: Int = 131_072
+
 const huffman_max_tree_depth: Int = 11
 
 // Skip the Huffman path for very small chunks: the ~129-byte tree
@@ -137,13 +141,16 @@ pub fn frame_header_for_size(size: Int) -> Result(BitArray, codec.CodecError) {
 fn build_raw_blocks(bytes: BitArray, total: Int) -> BitArray {
   case total {
     0 -> block_header(0, 0, True)
-    _ -> emit_raw_blocks_loop(bytes, total, <<>>)
+    _ -> emit_raw_blocks_loop(bytes, total, initial_block_state.reps, <<>>)
   }
 }
 
+// `reps` are the repeated offsets the decoder holds when it reaches the
+// next block.
 fn emit_raw_blocks_loop(
   remaining_bytes: BitArray,
   remaining_size: Int,
+  reps: #(Int, Int, Int),
   acc: BitArray,
 ) -> BitArray {
   case remaining_size {
@@ -152,10 +159,12 @@ fn emit_raw_blocks_loop(
       let chunk_size = int.min(n, max_block_chunk)
       let is_last = chunk_size == n
       let #(chunk, rest) = bytes.split_at(remaining_bytes, chunk_size)
-      let chunk_block = pick_best_block(chunk, chunk_size, is_last)
+      let #(chunk_block, reps) =
+        pick_best_block(chunk, chunk_size, is_last, reps)
       emit_raw_blocks_loop(
         rest,
         remaining_size - chunk_size,
+        reps,
         bit_array.concat([acc, chunk_block]),
       )
     }
@@ -164,12 +173,15 @@ fn emit_raw_blocks_loop(
 
 /// Encode one chunk and return the smallest block representation: Raw,
 /// RLE (when the chunk is one repeating byte), a Compressed_Block of
-/// Huffman-coded literals, or a Compressed_Block of LZ77 sequences.
+/// Huffman-coded literals, or a Compressed_Block of LZ77 sequences.  Also
+/// returns the repeated offsets after the block, which only a block of
+/// sequences changes.
 fn pick_best_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
-) -> BitArray {
+  reps: #(Int, Int, Int),
+) -> #(BitArray, #(Int, Int, Int)) {
   let raw_block =
     bit_array.concat([
       block_header(chunk_size, 0, is_last),
@@ -201,18 +213,23 @@ fn pick_best_block(
   // trying when there's enough input to amortise the ~10-byte FSE
   // bitstream overhead.
   let seq_block = case chunk_size >= 4 {
-    True -> try_sequences_block(chunk, chunk_size, is_last)
+    True -> try_sequences_block(chunk, chunk_size, is_last, reps)
     False -> None
   }
 
   // On a tie the earlier one wins.
-  pick_smallest([
-    seq_block,
-    huff_4stream_block,
-    huff_block,
-    Some(raw_block),
-    rle_block,
-  ])
+  let smallest =
+    pick_smallest([
+      option.map(seq_block, fn(candidate) { candidate.0 }),
+      huff_4stream_block,
+      huff_block,
+      Some(raw_block),
+      rle_block,
+    ])
+  case seq_block {
+    Some(#(block, next_reps)) if block == smallest -> #(smallest, next_reps)
+    _ -> #(smallest, reps)
+  }
 }
 
 fn pick_smallest(candidates: List(Option(BitArray))) -> BitArray {
@@ -562,6 +579,7 @@ fn find_largest_loop(
   }
 }
 
+// Adds `diff` to the count at `target_idx`, which keeps at least one slot.
 fn adjust_normalized_at(
   normalized: List(Int),
   target_idx: Int,
@@ -573,7 +591,7 @@ fn adjust_normalized_at(
     [] -> list.reverse(acc)
     [head, ..rest] -> {
       let new_head = case cur_idx == target_idx {
-        True -> head + diff
+        True -> int.max(head + diff, 1)
         False -> head
       }
       adjust_normalized_at(rest, target_idx, diff, cur_idx + 1, [
@@ -1219,9 +1237,10 @@ fn of_to_code(raw_offset: Int) -> Int {
 }
 
 // Walk `sequences` in input order, threading the running rep-offset
-// triple (per RFC 8478 §3.1.1.5 — initial `(1, 4, 8)` per frame),
-// and produce the per-sequence FSE code + extra-bits tuples ready
-// for the backward bitstream loop.  Each match's real distance is
+// triple (per RFC 8478 §3.1.1.5, initial `(1, 4, 8)` per frame and
+// carried over from block to block), and produce the per-sequence FSE
+// code + extra-bits tuples ready for the backward bitstream loop,
+// with the triple after the last sequence.  Each match's real distance is
 // reduced to `raw_offset = 1/2/3` when it matches an entry in the
 // rep ring; otherwise it falls back to `real_distance + 3`.  The
 // rotation rules are split by `literal_length == 0` because that
@@ -1232,9 +1251,9 @@ fn compute_seq_codes(
   sequences: List(ZstdSequence),
   rep: #(Int, Int, Int),
   acc: List(#(Int, Int, Int, Int, Int, Int)),
-) -> List(#(Int, Int, Int, Int, Int, Int)) {
+) -> #(List(#(Int, Int, Int, Int, Int, Int)), #(Int, Int, Int)) {
   case sequences {
-    [] -> list.reverse(acc)
+    [] -> #(list.reverse(acc), rep)
     [seq, ..rest] -> {
       let ll_code = ll_to_code(seq.literal_length)
       let ml_code = ml_to_code(seq.match_length)
@@ -1495,7 +1514,9 @@ fn highest_used_symbol(counts: dict.Dict(Int, Int)) -> Int {
 
 // Floor-and-give-rest-to-largest normalization.  Every used symbol ends
 // up with at least one state slot so the resulting state table can encode
-// any input symbol.
+// any input symbol.  Rounding rare symbols up to one slot can overfill the
+// table by more slots than the most frequent symbol can give; the rest
+// then comes from whichever symbol has the most, one at a time.
 fn normalize_counts(
   counts: dict.Dict(Int, Int),
   max_used: Int,
@@ -1504,7 +1525,35 @@ fn normalize_counts(
   let total = int.sum(dict.values(counts))
   let raw = build_floor_normalized(counts, total, table_size, 0, max_used, [])
   let largest = find_largest_count_index(counts, max_used)
-  adjust_normalized_at(raw, largest, table_size - int.sum(raw), 0, [])
+  let spare = table_size - int.sum(raw)
+  let adjusted = adjust_normalized_at(raw, largest, spare, 0, [])
+  take_from_largest(adjusted, int.sum(adjusted) - table_size)
+}
+
+// Takes `excess` slots, one at a time, from the symbol that has the most.
+// The table has a slot for every symbol in use, so while it is overfull some
+// symbol has at least two and none drops to zero.
+fn take_from_largest(normalized: List(Int), excess: Int) -> List(Int) {
+  case excess {
+    0 -> normalized
+    _ -> {
+      let most = list.fold(normalized, 0, int.max)
+      take_from_largest(decrement_first(normalized, most, []), excess - 1)
+    }
+  }
+}
+
+fn decrement_first(
+  normalized: List(Int),
+  value: Int,
+  acc: List(Int),
+) -> List(Int) {
+  case normalized {
+    [] -> list.reverse(acc)
+    [head, ..rest] if head == value ->
+      list.append(list.reverse(acc), [head - 1, ..rest])
+    [head, ..rest] -> decrement_first(rest, value, [head, ..acc])
+  }
 }
 
 fn build_floor_normalized(
@@ -1621,19 +1670,21 @@ fn encode_sequences_count(num: Int) -> BitArray {
 }
 
 /// Try emitting `chunk` as a Compressed_Block with LZ77 sequences.
-/// Returns None when the match finder finds no matches.
+/// `reps` are the repeated offsets before the block; the ones after it are
+/// returned with it.  Returns None when the match finder finds no matches.
 fn try_sequences_block(
   chunk: BitArray,
   chunk_size: Int,
   is_last: Bool,
-) -> Option(BitArray) {
+  reps: #(Int, Int, Int),
+) -> Option(#(BitArray, #(Int, Int, Int))) {
   let #(sequences, literals) = build_zstd_sequences(chunk, chunk_size)
   use <- bool.guard(when: sequences == [], return: None)
   let num_sequences = list.length(sequences)
   let literals_section =
     encode_literals_section_choice(literals, bit_array.byte_size(literals))
   let count_bytes = encode_sequences_count(num_sequences)
-  let seq_codes = compute_seq_codes(sequences, #(1, 4, 8), [])
+  let #(seq_codes, next_reps) = compute_seq_codes(sequences, reps, [])
   // Predefined_Mode has a mode byte of 0 and no table descriptions, and
   // works for every input.
   let predefined =
@@ -1660,7 +1711,7 @@ fn try_sequences_block(
       pick_smallest([Some(predefined), fse_compressed]),
     ])
   let header = block_header(bit_array.byte_size(block_body), 2, is_last)
-  Some(<<header:bits, block_body:bits>>)
+  Some(#(<<header:bits, block_body:bits>>, next_reps))
 }
 
 // Pick the cheapest literals-section representation for the given
@@ -1733,12 +1784,31 @@ pub fn decode_with_limits(
   decode_frames_loop(bytes, <<>>, 0, limits)
 }
 
+// The loops over frames, blocks, sequences and zero-run flags call a
+// function that decodes one item and match on its result.  A self call
+// inside a `use <- result.try` callback is not in tail position on the
+// JavaScript target, where it adds stack frames for every item.
 fn decode_frames_loop(
   bytes: BitArray,
   acc: BitArray,
   accumulated_size: Int,
   limits: limit.Limits,
 ) -> Result(BitArray, codec.CodecError) {
+  case decode_frame(bytes, acc, accumulated_size, limits) {
+    Ok(#(<<>>, acc, _)) -> Ok(acc)
+    Ok(#(rest, acc, size)) -> decode_frames_loop(rest, acc, size, limits)
+    Error(reason) -> Error(reason)
+  }
+}
+
+// Decodes or skips one frame.  Returns the bytes after it, the output so
+// far and the size of that output.
+fn decode_frame(
+  bytes: BitArray,
+  acc: BitArray,
+  accumulated_size: Int,
+  limits: limit.Limits,
+) -> Result(#(BitArray, BitArray, Int), codec.CodecError) {
   // Skippable frames (RFC 8478 §3.1.2) have magic 0x184D2A5X for X
   // in 0..F.  The 4-byte LE Frame_Size that follows tells us how
   // many bytes of User_Data to skip.  The decoder must skip them
@@ -1746,7 +1816,9 @@ fn decode_frames_loop(
   case bytes {
     <<m:little-unsigned-size(32), _:bytes>>
       if m >= 0x184D2A50 && m <= 0x184D2A5F
-    -> skip_skippable_frame(bytes, acc, accumulated_size, limits)
+    ->
+      skip_skippable_frame(bytes)
+      |> result.map(fn(rest) { #(rest, acc, accumulated_size) })
     _ -> decode_data_frame(bytes, acc, accumulated_size, limits)
   }
 }
@@ -1756,7 +1828,7 @@ fn decode_data_frame(
   acc: BitArray,
   accumulated_size: Int,
   limits: limit.Limits,
-) -> Result(BitArray, codec.CodecError) {
+) -> Result(#(BitArray, BitArray, Int), codec.CodecError) {
   use #(checksum_flag, rest) <- result.try(parse_frame_header(bytes))
   use #(output, rest) <- result.try(decode_blocks(
     rest,
@@ -1769,28 +1841,15 @@ fn decode_data_frame(
   case next_size > limits.max_output_bytes {
     True ->
       Error(codec.LimitExceeded(limit: "max_output_bytes", actual: next_size))
-    False -> {
-      let acc = bit_array.concat([acc, output])
-      case bit_array.byte_size(rest) {
-        0 -> Ok(acc)
-        _ -> decode_frames_loop(rest, acc, next_size, limits)
-      }
-    }
+    False -> Ok(#(rest, bit_array.concat([acc, output]), next_size))
   }
 }
 
-fn skip_skippable_frame(
-  bytes: BitArray,
-  acc: BitArray,
-  accumulated_size: Int,
-  limits: limit.Limits,
-) -> Result(BitArray, codec.CodecError) {
+fn skip_skippable_frame(bytes: BitArray) -> Result(BitArray, codec.CodecError) {
   case bytes {
     <<_magic:bytes-size(4), frame_size:little-unsigned-size(32), rest:bytes>> ->
       case bytes.split(rest, frame_size) {
-        Ok(#(_, <<>>)) -> Ok(acc)
-        Ok(#(_, after_skip)) ->
-          decode_frames_loop(after_skip, acc, accumulated_size, limits)
+        Ok(#(_, after_skip)) -> Ok(after_skip)
         Error(Nil) ->
           Error(codec.InvalidData(
             message: "zstd skippable frame body is shorter than the declared Frame_Size",
@@ -1959,6 +2018,22 @@ fn decode_blocks(
   limits: limit.Limits,
   state: BlockState,
 ) -> Result(#(BitArray, BitArray), codec.CodecError) {
+  case decode_next_block(bytes, output, limits, state) {
+    Ok(#(True, output, rest, _)) -> Ok(#(output, rest))
+    Ok(#(False, output, rest, state)) ->
+      decode_blocks(rest, output, limits, state)
+    Error(reason) -> Error(reason)
+  }
+}
+
+// Reads a block header and its block.  Returns whether it was the last
+// block, the output so far, the bytes after the block and the new state.
+fn decode_next_block(
+  bytes: BitArray,
+  output: BitArray,
+  limits: limit.Limits,
+  state: BlockState,
+) -> Result(#(Bool, BitArray, BitArray, BlockState), codec.CodecError) {
   case bytes {
     <<b0, b1, b2, rest:bytes>> -> {
       let header =
@@ -1978,15 +2053,12 @@ fn decode_blocks(
         block_size,
         state,
       ))
-      use new_output <- result.try(bytes.append_with_limit(
+      use new_output <- result.map(bytes.append_with_limit(
         output,
         plain,
         limits,
       ))
-      case last {
-        True -> Ok(#(new_output, rest))
-        False -> decode_blocks(rest, new_output, limits, next_state)
-      }
+      #(last, new_output, rest, next_state)
     }
     _ -> Error(codec.InvalidData(message: "truncated zstd block header"))
   }
@@ -2540,14 +2612,13 @@ fn apply_sequences_with_tables(
         ml_log,
         "match_length",
       ))
-      let prev_size = list.length(previous_output_rev)
       let #(rep0, rep1, rep2) = reps
       let ctx =
         SeqContext(
           literals: literals,
           literal_pos: 0,
           output_rev: previous_output_rev,
-          output_prev_size: prev_size,
+          room: max_block_output,
           rep0: rep0,
           rep1: rep1,
           rep2: rep2,
@@ -2569,7 +2640,8 @@ type SeqContext {
     literals: BitArray,
     literal_pos: Int,
     output_rev: List(Int),
-    output_prev_size: Int,
+    /// Bytes the sequences may still add to this block.
+    room: Int,
     rep0: Int,
     rep1: Int,
     rep2: Int,
@@ -2731,21 +2803,25 @@ fn decode_fse_distribution(
     False -> Ok(#(list.reverse(acc), reader))
     True ->
       case previous_is_zero {
-        True -> {
-          use #(extra, reader) <- result.try(read_zero_rle(reader, 0, label))
-          let acc = bytes.prepend_copies(0, extra, acc)
-          decode_fse_distribution(
-            reader,
-            remaining,
-            threshold,
-            bit_count,
-            False,
-            charnum + extra,
-            max_symbol,
-            acc,
-            label,
-          )
-        }
+        True ->
+          case read_zero_rle(reader, 0, label) {
+            Ok(#(extra, reader)) ->
+              decode_fse_distribution(
+                reader,
+                remaining,
+                threshold,
+                bit_count,
+                False,
+                charnum + extra,
+                max_symbol,
+                // Zeros past the last symbol change nothing, and a run can be
+                // millions of them.  One that ends in the alphabet has at
+                // most `max_symbol`, because it follows a count of zero.
+                bytes.prepend_copies(0, int.min(extra, max_symbol), acc),
+                label,
+              )
+            Error(reason) -> Error(reason)
+          }
         False -> {
           let #(value, reader) = fwd_peek(reader, bit_count)
           let #(count, bits_consumed) =
@@ -2778,14 +2854,10 @@ fn read_zero_rle(
   acc: Int,
   label: String,
 ) -> Result(#(Int, FwdBitReader), codec.CodecError) {
-  use #(value, reader) <- result.try(fwd_read(
-    reader,
-    2,
-    label <> " FSE distribution zero-RLE flag",
-  ))
-  case value {
-    3 -> read_zero_rle(reader, acc + 3, label)
-    n -> Ok(#(acc + n, reader))
+  case fwd_read(reader, 2, label <> " FSE distribution zero-RLE flag") {
+    Ok(#(3, reader)) -> read_zero_rle(reader, acc + 3, label)
+    Ok(#(value, reader)) -> Ok(#(acc + value, reader))
+    Error(reason) -> Error(reason)
   }
 }
 
@@ -2810,78 +2882,80 @@ fn decode_sequence_loop(
 ) -> Result(SeqContext, codec.CodecError) {
   case remaining {
     0 -> Ok(ctx)
-    _ -> {
-      let ll_code = state_symbol(ctx.ll_table, ctx.ll_state)
-      let of_code = state_symbol(ctx.of_table, ctx.of_state)
-      let ml_code = state_symbol(ctx.ml_table, ctx.ml_state)
-
-      use #(offset_value, reader) <- result.try(read_bits_for(
-        reader,
-        of_code,
-        "offset extra",
-      ))
-      use #(match_extra, reader) <- result.try(read_bits_for(
-        reader,
-        fse.ml_extra_bits(ml_code),
-        "match-length extra",
-      ))
-      use #(lit_extra, reader) <- result.try(read_bits_for(
-        reader,
-        fse.ll_extra_bits(ll_code),
-        "literal-length extra",
-      ))
-
-      let literal_length = fse.ll_base(ll_code) + lit_extra
-      let match_length = fse.ml_base(ml_code) + match_extra
-      let raw_offset = int.bitwise_shift_left(1, of_code) + offset_value
-      let #(actual_offset, ctx_after_offset) =
-        resolve_offset(ctx, raw_offset, literal_length)
-
-      // Copy literals and match into output_rev.
-      use ctx_after_lit <- result.try(copy_literals(
-        ctx_after_offset,
-        literal_length,
-      ))
-      use ctx_after_match <- result.try(copy_match(
-        ctx_after_lit,
-        actual_offset,
-        match_length,
-      ))
-
-      // Update states if not the last sequence.
-      case remaining {
-        1 -> Ok(ctx_after_match)
-        _ -> {
-          use #(reader, ll_state) <- result.try(update_state(
-            reader,
-            ctx.ll_table,
-            ctx.ll_state,
-            "literal_length",
-          ))
-          use #(reader, ml_state) <- result.try(update_state(
-            reader,
-            ctx.ml_table,
-            ctx.ml_state,
-            "match_length",
-          ))
-          use #(reader, of_state) <- result.try(update_state(
-            reader,
-            ctx.of_table,
-            ctx.of_state,
-            "offset",
-          ))
-          decode_sequence_loop(
-            remaining - 1,
-            SeqContext(
-              ..ctx_after_match,
-              ll_state: ll_state,
-              ml_state: ml_state,
-              of_state: of_state,
-            ),
-            reader,
-          )
-        }
+    _ ->
+      case decode_sequence(ctx, reader, remaining == 1) {
+        Ok(#(ctx, reader)) -> decode_sequence_loop(remaining - 1, ctx, reader)
+        Error(reason) -> Error(reason)
       }
+  }
+}
+
+fn decode_sequence(
+  ctx: SeqContext,
+  reader: fse.BackwardReader,
+  is_last: Bool,
+) -> Result(#(SeqContext, fse.BackwardReader), codec.CodecError) {
+  let ll_code = state_symbol(ctx.ll_table, ctx.ll_state)
+  let of_code = state_symbol(ctx.of_table, ctx.of_state)
+  let ml_code = state_symbol(ctx.ml_table, ctx.ml_state)
+
+  use #(offset_value, reader) <- result.try(read_bits_for(
+    reader,
+    of_code,
+    "offset extra",
+  ))
+  use #(match_extra, reader) <- result.try(read_bits_for(
+    reader,
+    fse.ml_extra_bits(ml_code),
+    "match-length extra",
+  ))
+  use #(lit_extra, reader) <- result.try(read_bits_for(
+    reader,
+    fse.ll_extra_bits(ll_code),
+    "literal-length extra",
+  ))
+
+  let literal_length = fse.ll_base(ll_code) + lit_extra
+  let match_length = fse.ml_base(ml_code) + match_extra
+  let raw_offset = int.bitwise_shift_left(1, of_code) + offset_value
+  let #(actual_offset, ctx_after_offset) =
+    resolve_offset(ctx, raw_offset, literal_length)
+
+  // Copy literals and match into output_rev.
+  use ctx_after_lit <- result.try(copy_literals(
+    ctx_after_offset,
+    literal_length,
+  ))
+  use ctx_after_match <- result.try(copy_match(
+    ctx_after_lit,
+    actual_offset,
+    match_length,
+    ctx.room - literal_length - match_length,
+  ))
+
+  // Update states if not the last sequence.
+  case is_last {
+    True -> Ok(#(ctx_after_match, reader))
+    False -> {
+      use #(reader, ll_state) <- result.try(update_state(
+        reader,
+        ctx.ll_table,
+        ctx.ll_state,
+        "literal_length",
+      ))
+      use #(reader, ml_state) <- result.try(update_state(
+        reader,
+        ctx.ml_table,
+        ctx.ml_state,
+        "match_length",
+      ))
+      use #(reader, of_state) <- result.map(update_state(
+        reader,
+        ctx.of_table,
+        ctx.of_state,
+        "offset",
+      ))
+      #(SeqContext(..ctx_after_match, ll_state:, ml_state:, of_state:), reader)
     }
   }
 }
@@ -2974,34 +3048,63 @@ fn copy_literals(
   }
 }
 
+// `room` is what the block may still add after this match.
 fn copy_match(
   ctx: SeqContext,
   offset: Int,
-  remaining: Int,
+  length: Int,
+  room: Int,
 ) -> Result(SeqContext, codec.CodecError) {
-  case remaining {
-    0 -> Ok(ctx)
-    _ -> {
-      case nth_from_back(ctx.output_rev, offset - 1) {
-        Ok(byte) ->
-          copy_match(
-            SeqContext(..ctx, output_rev: [byte, ..ctx.output_rev]),
-            offset,
-            remaining - 1,
-          )
-        Error(_) ->
+  case room < 0 {
+    True ->
+      Error(codec.InvalidData(
+        message: "zstd block decodes to more than 128 KiB",
+      ))
+    False ->
+      case copy_match_loop(ctx.output_rev, offset, length) {
+        Ok(output_rev) -> Ok(SeqContext(..ctx, output_rev:, room:))
+        Error(Nil) ->
           Error(codec.InvalidData(
             message: "zstd match offset exceeds emitted output",
           ))
+      }
+  }
+}
+
+// Copies runs of at most `offset` bytes.  A longer match overlaps the bytes
+// it adds, and those are again `offset` bytes back for the next run.  Each
+// run walks back over the output once, however many bytes it copies.
+fn copy_match_loop(
+  output_rev: List(Int),
+  offset: Int,
+  remaining: Int,
+) -> Result(List(Int), Nil) {
+  case remaining {
+    0 -> Ok(output_rev)
+    _ -> {
+      let run = int.min(offset, remaining)
+      case take_forward(list.drop(output_rev, offset - run), run, []) {
+        Ok(copied) ->
+          copy_match_loop(
+            list.fold(copied, output_rev, list.prepend),
+            offset,
+            remaining - run,
+          )
+        Error(Nil) -> Error(Nil)
       }
     }
   }
 }
 
-fn nth_from_back(values: List(Int), n: Int) -> Result(Int, Nil) {
-  case values, n {
-    [head, ..], 0 -> Ok(head)
-    [_, ..rest], _ -> nth_from_back(rest, n - 1)
+// The first `count` bytes of a reversed output, oldest first.
+fn take_forward(
+  output_rev: List(Int),
+  count: Int,
+  acc: List(Int),
+) -> Result(List(Int), Nil) {
+  case output_rev, count {
+    _, 0 -> Ok(acc)
+    [byte, ..rest], _ -> take_forward(rest, count - 1, [byte, ..acc])
     [], _ -> Error(Nil)
   }
 }
@@ -3017,24 +3120,12 @@ fn append_remaining_literals(ctx: SeqContext) -> BitArray {
   // `literal_pos` only moves past literals that were there, so it is
   // never past the end.
   let #(_, tail) = bytes.split_at(ctx.literals, ctx.literal_pos)
-  // ctx.output_rev now contains the previous blocks' bytes plus
-  // this block's bytes (most-recent first).  Trim the tail bytes
-  // that belong to previous blocks so we return only this block's
-  // payload.
-  let this_block_rev = list_drop_tail(ctx.output_rev, ctx.output_prev_size)
+  // ctx.output_rev now contains the previous blocks' bytes plus this
+  // block's bytes (most-recent first).  Keep the bytes that the sequences
+  // of this block added.
+  let this_block_rev = list.take(ctx.output_rev, max_block_output - ctx.room)
   let prefix = bytes.from_reversed_list(this_block_rev)
   bit_array.concat([prefix, tail])
-}
-
-/// Drop the `n` trailing elements from a list.  Used to strip the
-/// previous-blocks suffix off the running output buffer so only the
-/// current block's payload is returned.
-fn list_drop_tail(items: List(Int), n: Int) -> List(Int) {
-  let total = list.length(items)
-  case total - n {
-    keep if keep <= 0 -> []
-    keep -> list.take(items, keep)
-  }
 }
 
 fn decode_raw_block(
